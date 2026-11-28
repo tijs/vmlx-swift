@@ -948,11 +948,48 @@ final class Qwen35Attention: Module {
         let B = x.dim(0)
         let L = x.dim(1)
 
+        guard let (queries, keys, values, gate) = project(x, cache: cache) else { return x }
+
+        let output = JangHadamardAttention.attention(
+            queries: queries,
+            keys: keys,
+            values: values,
+            cache: cache,
+            scale: scale,
+            mask: mask,
+            enabled: JangHadamardAttention.applies(query: qProj, key: kProj, value: vProj)
+        )
+        .transposed(0, 2, 1, 3)
+        .reshaped(B, L, -1)
+
+        return oProj(sigmoidMultiply(output, gate))
+    }
+#if canImport(Darwin)
+    func spillForward(_ x: MLXArray, cache: ActiveKVCausalAttention) throws -> MLXArray {
+        guard let (queries, keys, values, gate) = project(x, cache: cache) else {
+            throw GenerationFailure(stage: .decoding, cause: "Qwen SSD KV query projection failed")
+        }
+        let half = JangHadamardAttention.useFloat16
+            && JangHadamardAttention.applies(query: qProj, key: kProj, value: vProj)
+        let dtype: DType = half ? .float16 : queries.dtype
+        let output = try cache.attention(
+            queries: queries.asType(dtype), keys: half ? keys.asType(dtype) : keys,
+            values: half ? values.asType(dtype) : values, scale: scale)
+        return oProj(sigmoidMultiply(
+            output.asType(queries.dtype).transposed(0, 2, 1, 3).reshaped(x.dim(0), x.dim(1), -1), gate))
+    }
+#endif
+
+    private func project(
+        _ x: MLXArray, cache: KVCache?
+    ) -> (queries: MLXArray, keys: MLXArray, values: MLXArray, gate: MLXArray)? {
+        let B = x.dim(0)
+        let L = x.dim(1)
         let qProjOutput = qProj(x)
         let qSplit = qProjOutput.reshaped(B, L, attentionHeads, -1).split(parts: 2, axis: -1)
         // Guard the query/gate split: an empty result from a recorded MLX error
         // would trap on subscript before the diagnostic can surface.
-        guard qSplit.count == 2 else { return x }
+        guard qSplit.count == 2 else { return nil }
         var queries = qSplit[0]
         let gate = qSplit[1].reshaped(B, L, -1)
 
@@ -971,20 +1008,9 @@ final class Qwen35Attention: Module {
         queries = applyRotaryPosition(rope, to: queries, cache: cache)
         keys = applyRotaryPosition(rope, to: keys, cache: cache)
 
-        let output = JangHadamardAttention.attention(
-            queries: queries,
-            keys: keys,
-            values: values,
-            cache: cache,
-            scale: scale,
-            mask: mask,
-            enabled: JangHadamardAttention.applies(query: qProj, key: kProj, value: vProj)
-        )
-        .transposed(0, 2, 1, 3)
-        .reshaped(B, L, -1)
-
-        return oProj(sigmoidMultiply(output, gate))
+        return (queries, keys, values, gate)
     }
+
 }
 
 // MARK: - SparseMoeBlock
@@ -1161,7 +1187,21 @@ final class Qwen35DecoderLayer: Module {
             r = selfAttn!(inputLayerNorm(x), mask: attentionMask, cache: cache)
         }
 
-        let h = x + r
+        return feedForward(x + r)
+    }
+
+#if canImport(Darwin)
+    func spillForward(
+        _ x: MLXArray, ssmMask: MLXArray?, cache: KVCache
+    ) throws -> MLXArray {
+        guard let spillCache = cache as? ActiveKVCausalAttention, let selfAttn else {
+            return self(x, attentionMask: .none, ssmMask: ssmMask, cache: cache)
+        }
+        return feedForward(x + (try selfAttn.spillForward(inputLayerNorm(x), cache: spillCache)))
+    }
+#endif
+
+    private func feedForward(_ h: MLXArray) -> MLXArray {
         if NativeMTPPhaseDiagnostics.enabled {
             let start = Date.timeIntervalSinceReferenceDate
             let out = (mlp as! UnaryLayer)(postAttentionLayerNorm(h))
@@ -1336,6 +1376,18 @@ public class Qwen35TextModelInner: Module {
         return hiddenStates
     }
 
+#if canImport(Darwin)
+    func spillForward(_ inputs: MLXArray, cache: [KVCache]) throws -> MLXArray {
+        var hiddenStates = embedTokens(inputs)
+        let ssmMask = createSSMMask(h: hiddenStates, cache: cache[ssmIdx] as? MambaCache)
+        for (index, layer) in layers.enumerated() {
+            try Task.checkCancellation()
+            hiddenStates = try layer.spillForward(hiddenStates, ssmMask: ssmMask, cache: cache[index])
+        }
+        return norm(hiddenStates)
+    }
+#endif
+
     /// Forward with optional per-block hidden-state capture. Mirrors
     /// `Qwen3ModelInner.callAsFunctionCapturing`. Empty `captureLayerIDs`
     /// produces output byte-identical to the plain forward.
@@ -1409,6 +1461,21 @@ public class Qwen35TextModel: Module, LLMModel, KVCacheDimensionProvider, Hidden
         }
         return out
     }
+
+#if canImport(Darwin)
+    public func generationForward(
+        _ input: LMInput.Text, cache: [KVCache]?, state: LMOutput.State?
+    ) throws -> LMOutput {
+        guard let cache, cache.contains(where: { $0 is ActiveKVCausalAttention }) else {
+            return self(input, cache: cache, state: state)
+        }
+        guard input.mask == nil else {
+            throw GenerationFailure(stage: .preparation, cause: "Qwen text SSD KV requires unpadded input")
+        }
+        let h = try model.spillForward(input.tokens, cache: cache)
+        return LMOutput(logits: lmHead.map { $0(h) } ?? model.embedTokens.asLinear(h))
+    }
+#endif
 
     /// `HiddenStateCaptureModel` conformance — forwards to the inner
     /// capturing variant. Empty `captureLayerIDs` yields byte-identical
@@ -1731,6 +1798,14 @@ public class Qwen35Model: Module, LLMModel, KVCacheDimensionProvider, HiddenStat
         languageModel(inputs, cache: cache)
     }
 
+#if canImport(Darwin)
+    public func generationForward(
+        _ input: LMInput.Text, cache: [KVCache]?, state: LMOutput.State?
+    ) throws -> LMOutput {
+        try languageModel.generationForward(input, cache: cache, state: state)
+    }
+#endif
+
     /// `HiddenStateCaptureModel` conformance — delegates through the
     /// inner language model. Hybrid SSM decoder layers capture alongside
     /// attention layers; drafters that target Qwen 3.5 can read states
@@ -1863,3 +1938,49 @@ extension Qwen35Model: PrefixCacheInvariantModel {
     /// cold cache. A required-tool selection therefore keeps the ordinary longest-prefix restore.
     public var exactPrefixRestoreIsSuffixIndependent: Bool { true }
 }
+
+
+#if canImport(Darwin)
+extension Qwen35TextModel: ActiveKVSpillModel {
+    public var activeKVSpillGeometry: ActiveKVSpillGeometry? {
+        let config = configuration
+        let fullAttention = model.layers.filter { !$0.isLinear }.count
+        let recurrent = model.layers.count - fullAttention
+        let headDimension = config.headDim ?? config.hiddenSize / config.attentionHeads
+        let recurrentState = config.linearNumValueHeads * config.linearKeyHeadDim * config.linearValueHeadDim
+        let convolutionWidth = 2 * config.linearNumKeyHeads * config.linearKeyHeadDim
+            + config.linearNumValueHeads * config.linearValueHeadDim
+        return ActiveKVSpillGeometry.causal(
+            layers: fullAttention, queryHeads: config.attentionHeads, kvHeads: config.kvHeads,
+            headDimension: headDimension,
+            companionBytes: recurrent * (recurrentState + convolutionWidth * config.linearConvKernelDim) * 4)
+    }
+
+    public func newSpillCache(
+        parameters: GenerateParameters?, directory: URL, pageTokens: Int, byteLimit: Int
+    ) throws -> [KVCache] {
+        let fullAttention = model.layers.filter { !$0.isLinear }.count
+        guard fullAttention > 0, pageTokens > 0, byteLimit >= fullAttention else {
+            throw GenerationFailure(stage: .preparation, cause: "Invalid Qwen text SSD KV allowance")
+        }
+        return model.layers.map { layer -> KVCache in
+            if layer.isLinear { return MambaCache() }
+            return ActiveKVCausalAttention(history: ActiveKVSpillHistory(
+                directory: directory, pageTokens: pageTokens, byteLimit: byteLimit / fullAttention))
+        }
+    }
+}
+
+extension Qwen35Model: ActiveKVSpillModel {
+    public var activeKVSpillGeometry: ActiveKVSpillGeometry? {
+        languageModel.activeKVSpillGeometry
+    }
+
+    public func newSpillCache(
+        parameters: GenerateParameters?, directory: URL, pageTokens: Int, byteLimit: Int
+    ) throws -> [KVCache] {
+        try languageModel.newSpillCache(
+            parameters: parameters, directory: directory, pageTokens: pageTokens, byteLimit: byteLimit)
+    }
+}
+#endif

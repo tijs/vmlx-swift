@@ -2084,11 +2084,21 @@ public struct TokenIterator: TokenIteratorProtocol {
         let usesActiveSpill = cache?.contains {
             ($0 as? any ActiveKVSpillCache)?.usesActiveKVSpill == true
         } ?? false
-        if usesActiveSpill, input.hasMediaContent || parameters.draftStrategy != nil
-            || parameters.kvBits != nil || parameters.kvMode != .none {
-            throw GenerationFailure(
-                stage: .preparation,
-                cause: "Active SSD KV requires eager text generation with the model's native KV precision")
+        if usesActiveSpill {
+#if canImport(Darwin)
+            let supportsMedia = (model as? any ActiveKVSpillModel)?.supportsActiveKVSpillMedia == true
+#else
+            let supportsMedia = false
+#endif
+            guard !input.hasMediaContent || supportsMedia else {
+                throw GenerationFailure(
+                    stage: .preparation, cause: "Active SSD KV does not support media on this model")
+            }
+            guard parameters.draftStrategy == nil, parameters.kvBits == nil, parameters.kvMode == .none else {
+                throw GenerationFailure(
+                    stage: .preparation,
+                    cause: "Active SSD KV requires eager generation with the model's native KV precision")
+            }
         }
         let reusableCoordinator = usesActiveSpill ? nil : cacheCoordinator
         let visitModel = model as? any AlignedVisitPrefixModel

@@ -888,6 +888,7 @@ let package = Package(
             path: "Tests/MLXLMCommonFocusedTests",
             sources: [
                 "ActiveKVSpillFileTests.swift",
+                "ActiveKVCausalAttentionTests.swift",
                 "KVTileSoftmaxTests.swift",
                 "MultiRowDecodeAttentionTests.swift",
                 "ProposalHeadStampTests.swift",

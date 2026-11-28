@@ -20,6 +20,21 @@ public struct ActiveKVSpillGeometry: Sendable {
         self.fixedResidentBytes = fixedResidentBytes
     }
 
+    package static func causal(
+        layers: Int, queryHeads: Int, kvHeads: Int, headDimension: Int, companionBytes: Int
+    ) -> Self? {
+        guard layers > 0 else { return nil }
+        let page = 1024
+        let step = 128
+        let layerToken = kvHeads * headDimension * 2 * MemoryLayout<Float>.size
+        let staging = layerToken * page * (layers + 6)
+        let reduction = queryHeads * step * (page * 4 + headDimension * 2)
+            * MemoryLayout<Float>.size
+        return Self(
+            pageTokens: page, prefillStepSize: step, diskBytesPerToken: layerToken * layers,
+            residentBytesPerToken: 0, fixedResidentBytes: companionBytes + staging + reduction)
+    }
+
     /// Round up so every layer can finish its final page within the allowance.
     public func diskBytes(forTokens tokens: Int) -> Int? {
         guard tokens > 0 else { return nil }
@@ -41,9 +56,13 @@ public struct ActiveKVSpillGeometry: Sendable {
 
 public protocol ActiveKVSpillModel: LanguageModel {
     var activeKVSpillGeometry: ActiveKVSpillGeometry? { get }
+    var supportsActiveKVSpillMedia: Bool { get }
 
     func newSpillCache(
         parameters: GenerateParameters?, directory: URL, pageTokens: Int, byteLimit: Int
     ) throws -> [KVCache]
+}
+extension ActiveKVSpillModel {
+    public var supportsActiveKVSpillMedia: Bool { false }
 }
 #endif

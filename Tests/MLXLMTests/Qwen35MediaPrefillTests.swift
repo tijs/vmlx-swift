@@ -112,6 +112,35 @@ struct Qwen35MediaPrefillTests {
         try assertChunkParity(videoFirst: true, window: 128, tailCount: 257)
     }
 
+#if canImport(Darwin)
+    @Test("SSD attention preserves image/video positions through prefill and decode",
+          arguments: [false, true])
+    func spillMediaPrefill(videoFirst: Bool) throws {
+        try MLXMetalTestLock.withLock {
+            let resident = try model()
+            let spilled = try model()
+            let input = input(videoFirst: videoFirst, mask: true)
+            let residentCache = resident.newCache(parameters: nil)
+            let spillCache = try spilled.newSpillCache(
+                parameters: nil, directory: FileManager.default.temporaryDirectory,
+                pageTokens: 4, byteLimit: 1_048_576)
+            let expected = try logits(resident.prepare(input, cache: residentCache, windowSize: 4))
+            let actual = try logits(spilled.prepare(input, cache: spillCache, windowSize: 4))
+            equal(actual, expected)
+            let usage = try #require(ActiveKVSpillUsage.measure(cache: spillCache))
+            #expect(usage.bytesWritten > 0)
+            #expect(usage.bytesRead > 0)
+            #expect(spillCache.allSatisfy { $0.offset == input.text.tokens.dim(1) })
+            for token: Int32 in [31, 32] {
+                let next = MLXArray([token], [1, 1])
+                let decoded = try spilled.generationForward(
+                    .init(tokens: next), cache: spillCache, state: nil)
+                equal(decoded.logits, resident(next, cache: residentCache))
+            }
+        }
+    }
+#endif
+
     private func assertChunkParity(videoFirst: Bool, window: Int, tailCount: Int) throws {
         try MLXMetalTestLock.withLock {
             for initialOffset in [0, 3] {
