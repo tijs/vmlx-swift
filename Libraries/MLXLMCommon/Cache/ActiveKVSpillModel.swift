@@ -22,7 +22,7 @@ public struct ActiveKVSpillGeometry: Sendable {
 
     package static func causal(
         layers: Int, queryHeads: Int, kvHeads: Int, headDimension: Int, companionBytes: Int,
-        residentBytesPerToken: Int = 0
+        residentBytesPerToken: Int = 0, usesNativeAttention: Bool = false
     ) -> Self? {
         guard layers > 0 else { return nil }
         let page = 1024
@@ -31,9 +31,13 @@ public struct ActiveKVSpillGeometry: Sendable {
         let staging = layerToken * page * (layers + 6)
         let reduction = queryHeads * step * (page * 4 + headDimension * 2)
             * MemoryLayout<Float>.size
+        // Paged operands, their contiguous copies and native work buffers
+        // coexist for one full-attention layer. Charge the explicit prefill
+        // mask at the same conservative four-byte width.
+        let nativeStagingPerToken = usesNativeAttention ? layerToken * 4 + step * 4 : 0
         return Self(
             pageTokens: page, prefillStepSize: step, diskBytesPerToken: layerToken * layers,
-            residentBytesPerToken: residentBytesPerToken,
+            residentBytesPerToken: residentBytesPerToken + nativeStagingPerToken,
             fixedResidentBytes: companionBytes + staging + reduction)
     }
 

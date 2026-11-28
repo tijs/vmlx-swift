@@ -5,9 +5,11 @@ import MLX
 /// policy belong to the model and must be applied before appending keys.
 package final class ActiveKVCausalAttention: BaseKVCache, ActiveKVSpillPrefixLayer {
     package let activeKVSpillHistory: ActiveKVSpillHistory?
+    private let usesNativeAttention: Bool
 
-    package init(history: ActiveKVSpillHistory) {
+    package init(history: ActiveKVSpillHistory, usesNativeAttention: Bool = false) {
         self.activeKVSpillHistory = history
+        self.usesNativeAttention = usesNativeAttention
         super.init()
         offset = history.count
     }
@@ -19,7 +21,7 @@ package final class ActiveKVCausalAttention: BaseKVCache, ActiveKVSpillPrefixLay
     }
 
     package func prefixCopy(spillHistory: ActiveKVSpillHistory) -> any KVCache {
-        ActiveKVCausalAttention(history: spillHistory)
+        ActiveKVCausalAttention(history: spillHistory, usesNativeAttention: usesNativeAttention)
     }
 
     package func attention(
@@ -36,6 +38,9 @@ package final class ActiveKVCausalAttention: BaseKVCache, ActiveKVSpillPrefixLay
         let start = history.count
         try history.append(keys: keys, values: values)
         offset = history.count
+        if usesNativeAttention {
+            return try nativeAttention(queries, scale: scale, start: start, history: history)
+        }
         return try withError { error in
             let heads = queries.dim(1)
             let kvHeads = keys.dim(1)
@@ -61,6 +66,39 @@ package final class ActiveKVCausalAttention: BaseKVCache, ActiveKVSpillPrefixLay
                 try error.check()
             }
             return accumulator.output(dtype: queries.dtype).reshaped(1, heads, rows, valueWidth)
+        }
+    }
+
+    /// Materialize one layer at a time. The projection and mask reach the same
+    /// native attention function as resident inference. Evaluating here keeps
+    /// its staged tensors from escaping into the next layer's lazy graph.
+    private func nativeAttention(
+        _ queries: MLXArray, scale: Float, start: Int, history: ActiveKVSpillHistory
+    ) throws -> MLXArray {
+        try withError { error in
+            var allKeys: [MLXArray] = []
+            var allValues: [MLXArray] = []
+            try history.forEachTile { _, keys, values in
+                eval(keys, values)
+                try error.check()
+                allKeys.append(keys)
+                allValues.append(values)
+            }
+            let rows = queries.dim(2)
+            let mask: MLXFast.ScaledDotProductAttentionMaskMode
+            if rows == 1 {
+                mask = .none
+            } else if start == 0 {
+                mask = .causal
+            } else {
+                mask = .array(createCausalMask(n: rows, offset: start))
+            }
+            let output = MLXFast.scaledDotProductAttention(
+                queries: queries, keys: concatenated(allKeys, axis: 2),
+                values: concatenated(allValues, axis: 2), scale: scale, mask: mask)
+            eval(output)
+            try error.check()
+            return output
         }
     }
 }

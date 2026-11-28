@@ -1953,7 +1953,8 @@ extension Qwen35TextModel: ActiveKVSpillModel {
         return ActiveKVSpillGeometry.causal(
             layers: fullAttention, queryHeads: config.attentionHeads, kvHeads: config.kvHeads,
             headDimension: headDimension,
-            companionBytes: recurrent * (recurrentState + convolutionWidth * config.linearConvKernelDim) * 4)
+            companionBytes: recurrent * (recurrentState + convolutionWidth * config.linearConvKernelDim) * 4,
+            usesNativeAttention: true)
     }
 
     public func newSpillCache(
@@ -1966,7 +1967,8 @@ extension Qwen35TextModel: ActiveKVSpillModel {
         return model.layers.map { layer -> KVCache in
             if layer.isLinear { return MambaCache() }
             return ActiveKVCausalAttention(history: ActiveKVSpillHistory(
-                directory: directory, pageTokens: pageTokens, byteLimit: byteLimit / fullAttention))
+                directory: directory, pageTokens: pageTokens, byteLimit: byteLimit / fullAttention),
+                usesNativeAttention: true)
         }
     }
 }

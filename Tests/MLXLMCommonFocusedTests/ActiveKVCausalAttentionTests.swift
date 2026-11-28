@@ -22,6 +22,9 @@ final class ActiveKVCausalAttentionTests: XCTestCase {
             let model = Qwen35TextModel(config)
             let geometry = try XCTUnwrap(model.activeKVSpillGeometry)
             XCTAssertEqual(geometry.diskBytesPerToken, 2 * 8 * 2 * 4)
+            XCTAssertGreaterThan(geometry.residentBytesPerToken, geometry.diskBytesPerToken)
+            XCTAssertGreaterThan(try XCTUnwrap(geometry.residentBytes(forTokens: 8)),
+                                 try XCTUnwrap(geometry.residentBytes(forTokens: 6)))
 
             let resident = model.newCache(parameters: nil)
             let spill = try model.newSpillCache(
@@ -33,8 +36,7 @@ final class ActiveKVCausalAttentionTests: XCTestCase {
                 let expected = try model.generationForward(input, cache: resident, state: nil).logits
                 let actual = try model.generationForward(input, cache: spill, state: nil).logits
                 XCTAssertEqual(actual.shape, expected.shape)
-                let error = MLX.max(abs(actual - expected)).item(Float.self)
-                XCTAssertLessThan(error, 0.0001)
+                XCTAssertEqual(actual.asArray(Float.self), expected.asArray(Float.self))
                 for (streamed, dense) in zip(spill, resident) {
                     XCTAssertEqual(streamed.offset, dense.offset)
                 }
