@@ -120,6 +120,8 @@ struct Qwen35MediaPrefillTests {
             let resident = try model()
             let spilled = try model()
             let input = input(videoFirst: videoFirst, mask: true)
+            let geometry = try #require(spilled.activeKVSpillGeometry)
+            #expect(geometry.residentBytesPerToken >= 32 * MemoryLayout<Float>.size)
             let residentCache = resident.newCache(parameters: nil)
             let spillCache = try spilled.newSpillCache(
                 parameters: nil, directory: FileManager.default.temporaryDirectory,

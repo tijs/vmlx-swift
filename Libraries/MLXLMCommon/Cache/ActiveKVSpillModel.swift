@@ -21,7 +21,8 @@ public struct ActiveKVSpillGeometry: Sendable {
     }
 
     package static func causal(
-        layers: Int, queryHeads: Int, kvHeads: Int, headDimension: Int, companionBytes: Int
+        layers: Int, queryHeads: Int, kvHeads: Int, headDimension: Int, companionBytes: Int,
+        residentBytesPerToken: Int = 0
     ) -> Self? {
         guard layers > 0 else { return nil }
         let page = 1024
@@ -32,7 +33,8 @@ public struct ActiveKVSpillGeometry: Sendable {
             * MemoryLayout<Float>.size
         return Self(
             pageTokens: page, prefillStepSize: step, diskBytesPerToken: layerToken * layers,
-            residentBytesPerToken: 0, fixedResidentBytes: companionBytes + staging + reduction)
+            residentBytesPerToken: residentBytesPerToken,
+            fixedResidentBytes: companionBytes + staging + reduction)
     }
 
     /// Round up so every layer can finish its final page within the allowance.

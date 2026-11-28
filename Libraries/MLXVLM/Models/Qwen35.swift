@@ -5871,10 +5871,16 @@ extension Qwen35: ActiveKVSpillModel {
         let recurrentState = config.linearNumValueHeads * config.linearKeyHeadDim * config.linearValueHeadDim
         let convolutionWidth = 2 * config.linearNumKeyHeads * config.linearKeyHeadDim
             + config.linearNumValueHeads * config.linearValueHeadDim
+        // Media prepare materializes the prompt embeddings and scatters the
+        // two media kinds before chunking. Charge the full prompt, including
+        // the scatter indices and the three position axes, for vision bundles.
+        let mediaBytesPerToken = supportsActiveKVSpillMedia
+            ? (5 * config.hiddenSize + 3) * MemoryLayout<Float>.size : 0
         return ActiveKVSpillGeometry.causal(
             layers: fullAttention, queryHeads: config.attentionHeads, kvHeads: config.kvHeads,
             headDimension: headDimension,
-            companionBytes: recurrent * (recurrentState + convolutionWidth * config.linearConvKernelDim) * 4)
+            companionBytes: recurrent * (recurrentState + convolutionWidth * config.linearConvKernelDim) * 4,
+            residentBytesPerToken: mediaBytesPerToken)
     }
 
     public func newSpillCache(
