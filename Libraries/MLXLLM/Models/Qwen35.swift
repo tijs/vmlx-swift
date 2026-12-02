@@ -1060,9 +1060,19 @@ final class Qwen35SparseMoeBlock: Module, UnaryLayer {
         _sharedExpertGate.wrappedValue = Linear(args.hiddenSize, 1, bias: false)
     }
 
-    func callAsFunction(_ x: MLXArray) -> MLXArray {
-        var gates = gate(x)
-        gates = MLX.softmax(gates, axis: -1, precise: true)
+    private static let useFusedLogitRouter = ProcessInfo.processInfo.environment["VMLX_QWEN35_TEXT_LOGIT_ROUTER"] == "1"
+    private static let reportFusedLogitRouter: Void =
+        RuntimeDiagnostics.write(Data("[Qwen35] fused text router logits active\n".utf8))
+
+    private func route(_ x: MLXArray) -> (MLXArray, MLXArray) {
+        let logits = gate(x)
+        if Self.useFusedLogitRouter, !CompiledDecodeTrace.isActive, logits.shape == [1, 1, 256], topK == 8,
+           logits.dtype == .bfloat16, Device.defaultDevice().deviceType == .gpu,
+           let fused = Qwen35RouterTail.call(logits, topK: topK, normalize: normTopkProb) {
+            _ = Self.reportFusedLogitRouter
+            return fused
+        }
+        let gates = MLX.softmax(logits, axis: -1, precise: true)
 
         let inds: MLXArray
         let scores: MLXArray
@@ -1082,11 +1092,31 @@ final class Qwen35SparseMoeBlock: Module, UnaryLayer {
             scores = normTopkProb ? selected / selected.sum(axis: -1, keepDims: true) : selected
         }
 
-        let y = switchMLP(x, inds)
-        let combined = (y * scores.asType(y.dtype)[.ellipsis, .newAxis]).sum(axis: -2)
+        return (inds, scores)
+    }
 
+    func callAsFunction(_ x: MLXArray) -> MLXArray {
+        let (inds, scores) = route(x)
+        if Qwen35Q3GateUp.reduceEnabled, let routed = switchMLP.qwen35Q3Reduced(x, indices: inds, scores: scores) {
+            return routed + compiledSigmoidGate(sharedExpertGate(x), sharedExpert(x))
+        }
+        if Qwen35RoutedDown.enabled,
+           let combined = switchMLP.qwen35RoutedDecode(x, indices: inds, scores: scores) {
+            return combined + compiledSigmoidGate(sharedExpertGate(x), sharedExpert(x))
+        }
+
+        if Qwen35PrefillCombine.enabled, let routed = switchMLP.qwen35PrefillReduced(x, indices: inds, scores: scores) {
+            return routed + compiledSigmoidGate(sharedExpertGate(x), sharedExpert(x))
+        }
+        let y = switchMLP(x, inds)
         let sharedY = sharedExpert(x)
-        let gatedSharedY = compiledSigmoidGate(sharedExpertGate(x), sharedY)
+        let sharedGate = sharedExpertGate(x)
+        if let result = Qwen35DecodeCombine.apply(y, scores: scores.asType(y.dtype),
+                                                  shared: sharedY, gate: sharedGate) {
+            return result
+        }
+        let combined = (y * scores.asType(y.dtype)[.ellipsis, .newAxis]).sum(axis: -2)
+        let gatedSharedY = compiledSigmoidGate(sharedGate, sharedY)
 
         return combined + gatedSharedY
     }

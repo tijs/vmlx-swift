@@ -210,6 +210,12 @@ public func gatherSort(x: MLXArray, indices: MLXArray) -> (MLXArray, MLXArray, M
     return (sorted.x, sorted.indices, sorted.inverseOrder)
 }
 
+private enum ScatterInverseExpertOrder {
+    static let enabled = ProcessInfo.processInfo.environment["VMLX_SCATTER_INVERSE_EXPERT_ORDER"] == "1"
+    static let report: Void =
+        RuntimeDiagnostics.write(Data("[MoE] scatter inverse expert order active\n".utf8))
+}
+
 /// `gatherSort` that also returns the sort `order` (so a caller can align per-route values, e.g. routing scores, with
 /// the same permutation instead of sorting again).
 public func gatherSortWithOrder(x: MLXArray, indices: MLXArray)
@@ -218,7 +224,16 @@ public func gatherSortWithOrder(x: MLXArray, indices: MLXArray)
     let m = indices.dim(-1)
     let indices = indices.flattened()
     let order = argSort(indices)
-    let inverseOrder = argSort(order)
+    let inverseOrder: MLXArray
+    if ScatterInverseExpertOrder.enabled, order.size >= 4096 {
+        // Each sorted position writes to its unique original slot, even
+        // when multiple selected tokens route to the same expert.
+        let positions = arange(order.size, dtype: order.dtype)
+        inverseOrder = putAlong(.zeros(like: order), order, values: positions, axis: 0)
+        _ = ScatterInverseExpertOrder.report
+    } else {
+        inverseOrder = argSort(order)
+    }
 
     return (
         x.flattened(start: 0, end: -3)[sortedRouteTokens(order, routes: m)],
@@ -487,6 +502,54 @@ public class SwitchGLU: Module, SwitchGLULayer {
             return
         }
 
+        materializeGateUp(g, u)
+    }
+
+    package static func prepareQwen35ResidentBanks(in model: Module) {
+        guard ProcessInfo.processInfo.environment["VMLX_QWEN35_RESIDENT_GATE_UP"] == "1" else { return }
+        var packed = 0
+        for case let bank as SwitchGLU in model.modules() {
+            if bank.prepareResidentAffineGateUp() {
+                packed += 1
+                // The old bank is now allocator cache. Bound the loading peak
+                // on unified-memory hosts before packing the next layer.
+                if MLX.Memory.cacheMemory >= 512 * 1024 * 1024 { MLX.Memory.clearCache() }
+            }
+        }
+        if packed > 0 { MLX.Memory.clearCache() }
+        RuntimeDiagnostics.write(Data("[Qwen35] resident affine gate/up banks: \(packed)\n".utf8))
+    }
+
+    private var ownsPackedGateUp = false
+
+    // Called exclusively by the loader, after checkpoint validation and before the
+    // model is exposed to an inference caller. Keep each parameter name available
+    // as a view so the two projection modules no longer own a duplicate allocation.
+    package func prepareResidentAffineGateUp() -> Bool {
+        guard !fusionAttempted, allowFusedGateUpCache, supportsFusedSwiGLUReduction,
+              inputDims == 2048, hiddenDims == 512, numExperts == 256,
+              let g = gateProj as? QuantizedSwitchLinear, let u = upProj as? QuantizedSwitchLinear,
+              g.bias == nil, u.bias == nil, g.mode == .affine, u.mode == .affine,
+              g.bits == u.bits, g.groupSize == u.groupSize,
+              g.weight.shape == u.weight.shape, g.weight.dtype == u.weight.dtype,
+              g.scales.shape == u.scales.shape, g.scales.dtype == u.scales.dtype,
+              let gb = g.biases, let ub = u.biases, gb.shape == ub.shape, gb.dtype == ub.dtype
+        else { return false }
+        materializeGateUp(g, u)
+        let weights = MLX.split(fusedGateUpWeight!, parts: 2, axis: -2)
+        let scales = MLX.split(fusedGateUpScales!, parts: 2, axis: -2)
+        let biases = MLX.split(fusedGateUpBiases!, parts: 2, axis: -2)
+        for (i, projection) in [g, u].enumerated() {
+            projection.update(parameters: ModuleParameters.unflattened([
+                "weight": weights[i], "scales": scales[i], "biases": biases[i]
+            ]))
+        }
+        fusionAttempted = true
+        ownsPackedGateUp = true
+        return true
+    }
+
+    private func materializeGateUp(_ g: QuantizedSwitchLinear, _ u: QuantizedSwitchLinear) {
         // Concatenate along output axis. Quantized SwitchLinear weights are
         // shaped `[E, out, in_packed]`, so axis -2 stacks gate and up along
         // the output dimension, giving `[E, 2*hidden, in_packed]`. scales
@@ -538,13 +601,39 @@ public class SwitchGLU: Module, SwitchGLULayer {
         callAsFunction(x, indices, preDownScores: nil)
     }
 
+    package func qwen35RoutedDecode(_ x: MLXArray, indices: MLXArray, scores: MLXArray) -> MLXArray? {
+        guard Qwen35RoutedDown.enabled, ownsPackedGateUp, supportsFusedSwiGLUReduction,
+              isSiluActivation, swigluLimit == nil, fusedBits == 4, fusedGroupSize == 64,
+              fusedMode == .affine, let weight = fusedGateUpWeight, let scales = fusedGateUpScales,
+              let biases = fusedGateUpBiases, scores.dtype == .bfloat16, scores.shape == [1, 1, 8],
+              let down = downProj as? QuantizedSwitchLinear, down.bits == 4, down.groupSize == 64,
+              down.mode == .affine, down.bias == nil, let downBiases = down.biases,
+              down.weight.shape == [256, 2048, 64], down.weight.dtype == .uint32,
+              down.scales.shape == [256, 2048, 8], down.scales.dtype == .bfloat16,
+              downBiases.shape == down.scales.shape, downBiases.dtype == .bfloat16,
+              let activated = Qwen35RoutedGateUp.apply(x, indices: indices, weight: weight,
+                                                        scales: scales, biases: biases) else { return nil }
+        return Qwen35RoutedDown.reduce(activated, indices: indices, scores: scores, weight: down.weight,
+                                       scales: down.scales, biases: downBiases)
+    }
+
+    package func qwen35Q3Reduced(_ x: MLXArray, indices: MLXArray, scores: MLXArray) -> MLXArray? {
+        guard Qwen35Q3GateUp.reduceEnabled, ownsPackedGateUp, supportsFusedSwiGLUReduction,
+              isSiluActivation, swigluLimit == nil, fusedBits == 3, fusedGroupSize == 64, fusedMode == .affine,
+              let weight = fusedGateUpWeight, let scales = fusedGateUpScales, let biases = fusedGateUpBiases,
+              let down = downProj as? QuantizedSwitchLinear,
+              let activated = Qwen35Q3GateUp.apply(x, indices: indices, weight: weight, scales: scales, biases: biases)
+        else { return nil }
+        return Qwen35Q3GateUp.reduce(activated, indices: indices, scores: scores, down: down)
+    }
+
     /// Qualified affine decode reduction. Returns nil unless projection geometry,
     /// backend policy, and the declared two-input SwiGLU math all match.
     /// Opaque/custom activations and scored glue never opt in by tensor shape alone.
     public func qwen4ExpReduced(
         _ input: MLXArray, indices: MLXArray, scores: MLXArray
     ) -> MLXArray? {
-        guard let reducer = qwen4ExpReducer else { return nil }
+        guard !ownsPackedGateUp, let reducer = qwen4ExpReducer else { return nil }
         return reducer(input, indices, scores)
     }
 
@@ -570,9 +659,21 @@ public class SwitchGLU: Module, SwitchGLULayer {
         _ indices: MLXArray,
         preDownScores: MLXArray?
     ) -> MLXArray {
+        projected(input, indices, preDownScores: preDownScores, sortedOutputScores: nil)
+    }
+
+    package func qwen35PrefillReduced(_ x: MLXArray, indices: MLXArray, scores: MLXArray) -> MLXArray? {
+        guard x.ndim == 3, x.dim(0) == 1, x.dim(1) >= 1024, x.dim(2) == 2048,
+              x.dtype == .bfloat16, scores.shape == [1, x.dim(1), 8], indices.shape == scores.shape,
+              !CompiledDecodeTrace.isActive, Device.defaultDevice().deviceType == .gpu else { return nil }
+        return projected(x, indices, preDownScores: nil, sortedOutputScores: scores)
+    }
+
+    private func projected(_ input: MLXArray, _ indices: MLXArray, preDownScores: MLXArray?,
+                           sortedOutputScores: MLXArray?) -> MLXArray {
         ensureFusedGateUp()
 
-        if compileSeparatedDecode, preDownScores == nil, glue == nil,
+        if sortedOutputScores == nil, !ownsPackedGateUp, compileSeparatedDecode, preDownScores == nil, glue == nil,
             scoredGlue == nil, isSiluActivation,
             let gate = gateProj as? QuantizedSwitchLinear,
             let up = upProj as? QuantizedSwitchLinear,
@@ -599,7 +700,7 @@ public class SwitchGLU: Module, SwitchGLULayer {
         let decodeThreshold = SwitchGLU.fusedGateUpDecodeThreshold
         let useFused =
             (fusedGateUpWeight != nil)
-            && (indices.size <= decodeThreshold)
+            && (ownsPackedGateUp || indices.size <= decodeThreshold)
 
         let inputDType = input.dtype
         var x = MLX.expandedDimensions(input, axes: [-2, -3])
@@ -636,7 +737,21 @@ public class SwitchGLU: Module, SwitchGLULayer {
         }
 
         var activated: MLXArray
-        if useFused, let fusedW = fusedGateUpWeight, let fusedS = fusedGateUpScales {
+        if Qwen35RoutedGateUp.enabled, ownsPackedGateUp, isSiluActivation,
+           supportsFusedSwiGLUReduction, swigluLimit == nil, preDownScores == nil,
+           fusedBits == 4, fusedGroupSize == 64, fusedMode == .affine,
+           let weight = fusedGateUpWeight, let scales = fusedGateUpScales,
+           let biases = fusedGateUpBiases,
+           let routed = Qwen35RoutedGateUp.apply(input, indices: idx, weight: weight,
+                                                  scales: scales, biases: biases) {
+            activated = routed
+        } else if Qwen35Q3GateUp.enabled, ownsPackedGateUp, isSiluActivation,
+                  supportsFusedSwiGLUReduction, swigluLimit == nil, preDownScores == nil,
+                  fusedBits == 3, fusedGroupSize == 64, fusedMode == .affine,
+                  let weight = fusedGateUpWeight, let scales = fusedGateUpScales, let biases = fusedGateUpBiases,
+                  let routed = Qwen35Q3GateUp.apply(input, indices: idx, weight: weight, scales: scales, biases: biases) {
+            activated = routed
+        } else if useFused, let fusedW = fusedGateUpWeight, let fusedS = fusedGateUpScales {
             // FUSED PATH — single gatherQuantizedMM for gate+up, then
             // split along output axis and apply compiled SwiGLU.
             // Decode-only per the threshold check above.
@@ -671,6 +786,9 @@ public class SwitchGLU: Module, SwitchGLULayer {
 
         x = downProj(activated, idx, sortedIndices: doSort)
 
+        if let sortedOutputScores {
+            return Qwen35PrefillCombine.apply(x, inverse: inverseOrder, scores: sortedOutputScores)
+        }
         if doSort {
             x = scatterUnsort(x: x, invOrder: inverseOrder, shape: indices.shape)
         }

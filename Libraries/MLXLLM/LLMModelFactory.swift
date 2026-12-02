@@ -2459,6 +2459,9 @@ public final class LLMModelFactory: ModelFactory {
 
         (model as? Inkling2LoopModel)?.prepareAttentionWeightsForInference()
 
+        if model is Qwen35Model || model is Qwen35TextModel {
+            SwitchGLU.prepareQwen35ResidentBanks(in: model)
+        }
         let tokenizer = try await tokenizerTask
 
         let messageGenerator =

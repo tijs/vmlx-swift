@@ -9,7 +9,7 @@ import Foundation
 import MLX
 import Testing
 
-@testable import MLXVLM
+import MLXLMCommon
 
 @Suite("Qwen3.5 fused router tail", .serialized)
 struct Qwen35RouterTailTests {
