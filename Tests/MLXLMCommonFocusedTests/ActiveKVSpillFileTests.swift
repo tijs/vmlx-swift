@@ -129,6 +129,30 @@ final class ActiveKVSpillFileTests: XCTestCase {
         }
     }
 
+    func testPageSelectionReadsStrongColdKeyAndRetainsFirstRecentAndTail() throws {
+        try withDirectory { directory in
+            try Device.withDefaultDevice(.cpu) {
+                let history = ActiveKVSpillHistory(
+                    directory: directory, pageTokens: 2, byteLimit: 256, tracksKeyBounds: true)
+                let keys = MLXArray([0, 0, 1, 1, 10, 9, 2, 2, 0] as [Float], [1, 1, 9, 1])
+                try history.append(keys: keys, values: keys)
+                let dense = ActiveKVSpillHistory(directory: directory, pageTokens: 2, byteLimit: 256)
+                XCTAssertNil(history.fork(into: dense))
+                let fork = try XCTUnwrap(history.fork())
+                let query = MLXArray([Float(1)], [1, 1, 1, 1])
+                let reversed = try fork.selectPages(query: -query, coldPageBudget: 1, recentTokens: 2)
+                XCTAssertEqual(reversed, IndexSet([0, 1, 3, 4]))
+                let selected = try fork.selectPages(query: query, coldPageBudget: 1, recentTokens: 2)
+                XCTAssertEqual(selected, IndexSet([0, 2, 3, 4]))
+                var ranges: [Range<Int>] = []
+                try fork.forEachTile(selectedPages: selected) { range, _, _ in ranges.append(range) }
+                XCTAssertEqual(ranges, [0..<2, 4..<6, 6..<8, 8..<9])
+                XCTAssertEqual(fork.bytesRead, 48)
+                XCTAssertNil(try fork.selectPages(query: query, coldPageBudget: 4, recentTokens: 2))
+            }
+        }
+    }
+
     private func withDirectory(_ body: (URL) throws -> Void) throws {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)

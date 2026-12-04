@@ -48,7 +48,7 @@ public final class ActiveKVSpillPrefixCache {
         let active = cache.compactMap {
             ($0 as? any ActiveKVSpillPrefixLayer)?.activeKVSpillHistory
         }
-        let usedRAM = cache.reduce(0) { bytes, layer in
+        let usedRAM = cache.reduce(active.reduce(0) { $0 + $1.keyBoundBytes }) { bytes, layer in
             bytes + layer.innerState().reduce(0) { $0 + $1.nbytes }
         }
         guard !active.isEmpty,

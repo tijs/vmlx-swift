@@ -9,6 +9,8 @@ package final class ActiveKVSpillHistory {
     private let directory: URL
     package let pageTokens: Int
     private let byteLimit: Int
+    private let tracksKeyBounds: Bool
+    private var keyBounds: [ActiveKVSpillKeyBounds] = []
     private var file: ActiveKVSpillFile?
     private var sealed: [ActiveKVSpillFile] = []
     private var sealedPageCount = 0
@@ -28,11 +30,15 @@ package final class ActiveKVSpillHistory {
         var valueBytes: Int
     }
 
-    package init(directory: URL, pageTokens: Int, byteLimit: Int) {
+    package init(
+        directory: URL, pageTokens: Int, byteLimit: Int,
+        tracksKeyBounds: Bool = false
+    ) {
         precondition(pageTokens > 0 && byteLimit > 0)
         self.directory = directory
         self.pageTokens = pageTokens
         self.byteLimit = byteLimit
+        self.tracksKeyBounds = tracksKeyBounds
     }
 
     package func append(keys: MLXArray, values: MLXArray) throws {
@@ -71,13 +77,18 @@ package final class ActiveKVSpillHistory {
             }
             guard let file else { throw ActiveKVSpillFile.Failure.invalidGeometry }
             while rows - start >= pageTokens {
+                try Task.checkCancellation()
                 let end = start + pageTokens
                 try withError { error in
-                    var bytes = joinedKeys[.ellipsis, start..<end, 0...].asData().data
+                    let pageKeys = joinedKeys[.ellipsis, start..<end, 0...]
+                    var bytes = pageKeys.asData().data
                     try error.check()
                     bytes.append(joinedValues[.ellipsis, start..<end, 0...].asData().data)
                     try error.check()
+                    let bounds = tracksKeyBounds ? ActiveKVSpillKeyBounds(keys: pageKeys) : nil
+                    try error.check()
                     _ = try bytes.withUnsafeBytes(file.append)
+                    if let bounds { keyBounds.append(bounds) }
                     bytesWritten += UInt64(pageBytes)
                 }
                 start = end
@@ -94,6 +105,34 @@ package final class ActiveKVSpillHistory {
             }
         }
         count += tokens
+    }
+
+    /// Select cold pages for single-token attention, keeping the sink-adjacent
+    /// first page, every page overlapping the relative-bias window, and the tail.
+    package func selectPages(
+        query: MLXArray, coldPageBudget: Int, recentTokens: Int
+    ) throws -> IndexSet? {
+        let pages = keyBounds.count
+        let firstRecent = max(1, (max(0, count - recentTokens - 1)) / pageTokens)
+        guard tracksKeyBounds, coldPageBudget > 0, recentTokens > 0,
+              firstRecent <= pages, firstRecent - 1 > coldPageBudget,
+              query.dim(0) == 1, query.dim(2) == 1,
+              let bounds = keyBounds.first,
+              query.dim(1) % bounds.heads == 0, query.dim(3) == bounds.width else { return nil }
+
+        let values = try withError { query.asType(.float32).asArray(Float.self) }
+        guard values.allSatisfy(\.isFinite) else { return nil }
+        let queryHeads = query.dim(1)
+        let group = queryHeads / bounds.heads
+        let ranked = (1..<firstRecent).map { (page: $0, score: keyBounds[$0].score(values, group: group)) }
+        guard ranked.allSatisfy({ $0.score.isFinite }) else { return nil }
+        let best = ranked.sorted {
+            $0.score == $1.score ? $0.page < $1.page : $0.score > $1.score
+        }.prefix(coldPageBudget)
+        var selected = IndexSet(integersIn: firstRecent..<(pages + 1))
+        selected.insert(0)
+        for candidate in best { selected.insert(candidate.page) }
+        return selected
     }
 
     /// The consumer must evaluate anything it needs from this tile before it
@@ -132,11 +171,12 @@ package final class ActiveKVSpillHistory {
     /// The bound limits descriptors even for indefinitely extended chats.
     package func fork(into empty: ActiveKVSpillHistory? = nil) -> ActiveKVSpillHistory? {
         guard (empty == nil || empty?.count == 0),
-              (empty == nil || empty?.pageTokens == pageTokens),
+              (empty == nil || (empty?.pageTokens == pageTokens && empty?.tracksKeyBounds == tracksKeyBounds)),
               sealed.count + (file == nil ? 0 : 1) <= 8 else { return nil }
         let target = ActiveKVSpillHistory(
             directory: empty?.directory ?? directory,
-            pageTokens: pageTokens, byteLimit: empty?.byteLimit ?? byteLimit)
+            pageTokens: pageTokens, byteLimit: empty?.byteLimit ?? byteLimit,
+            tracksKeyBounds: tracksKeyBounds)
         let currentBytes = file.map { $0.pageCount * $0.pageBytes } ?? 0
         let totalBytes = inheritedBytes + currentBytes
         guard totalBytes <= target.byteLimit else { return nil }
@@ -152,9 +192,14 @@ package final class ActiveKVSpillHistory {
         target.sealedPageCount = sealedPageCount
         target.inheritedBytes = totalBytes
         target.layout = layout
+        target.keyBounds = keyBounds
         target.count = count
         target.tail = tail
         return target
+    }
+
+    var keyBoundBytes: Int {
+        keyBounds.reduce(0) { $0 + $1.residentBytes }
     }
 
     package var storedBytes: Int {

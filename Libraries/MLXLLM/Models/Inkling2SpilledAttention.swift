@@ -3,6 +3,9 @@ import Foundation
 import MLX
 import MLXLMCommon
 
+let inklingSpillColdPageBudget = max(0, Int(
+    ProcessInfo.processInfo.environment["VMLX_INKLING_SPILL_COLD_PAGES"] ?? "") ?? 0)
+
 /// Evaluate global Inkling attention without materializing full-history KV.
 /// Convolution state and local visits are owned by the original visit caches.
 func inklingSpilledAttention(
@@ -23,10 +26,12 @@ func inklingSpilledAttention(
             return try Inkling2SpilledPrefill.attention(
                 queries: queries, projected: projected, sinks: sinks, history: history, extent: extent)
         }
+        let selected = try history.selectPages(
+            query: queries, coldPageBudget: inklingSpillColdPageBudget, recentTokens: extent)
         if Inkling2SpilledVector.supports(queries: queries, keys: keys, values: values, count: history.count) {
             return try Inkling2SpilledVector.attention(
                 queries: queries, projectedBias: projected[.ellipsis, ..<extent].asType(queries.dtype),
-                sinks: sinks, history: history)
+                sinks: sinks, history: history, selectedPages: selected)
         }
         let positions = MLXArray(Int32(start)..<Int32(start + rows)).expandedDimensions(axis: 1)
         var attention = KVTileSoftmax(
@@ -55,7 +60,7 @@ func inklingSpilledAttention(
             }
             attention.accumulate(scores: scores, values: tileValues.expandedDimensions(axis: 2))
         }
-        try history.forEachTile { page, keys, values in
+        try history.forEachTile(selectedPages: selected) { page, keys, values in
             // A larger SSD read can amortize transfers and synchronization.
             // Keep the original reduction width and order for greedy parity.
             let reductionWidth = 128

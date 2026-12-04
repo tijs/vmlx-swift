@@ -837,7 +837,8 @@ public final class Inkling2LoopModel:Module,LLMModel,KVCacheDimensionProvider,Th
             let visit = Inkling2VisitCache()
             visit.sharedDepth = sharedDepth
             visit.spillHistory = ActiveKVSpillHistory(
-                directory: directory, pageTokens: pageTokens, byteLimit: byteLimit / globalVisits)
+                directory: directory, pageTokens: pageTokens, byteLimit: byteLimit / globalVisits,
+                tracksKeyBounds: inklingSpillColdPageBudget > 0)
             return visit
         }
     }
@@ -921,7 +922,8 @@ extension Inkling2LoopModel: ActiveKVSpillModel {
         let scoreTile = text.heads * step * page * MemoryLayout<Float>.size * 4
         return ActiveKVSpillGeometry(
             pageTokens: page, prefillStepSize: step, diskBytesPerToken: globalToken * global,
-            residentBytesPerToken: 0, fixedResidentBytes: localBytes + pageAndStaging + scoreTile)
+            residentBytesPerToken: inklingSpillColdPageBudget > 0 ? (globalToken + 128) * global / page : 0,
+            fixedResidentBytes: localBytes + pageAndStaging + scoreTile)
     }
 }
 #endif

@@ -96,7 +96,7 @@ enum Inkling2SpilledVector {
 
     static func attention(
         queries: MLXArray, projectedBias: MLXArray, sinks: MLXArray,
-        history: ActiveKVSpillHistory
+        history: ActiveKVSpillHistory, selectedPages: IndexSet? = nil
     ) throws -> MLXArray {
         let rows = queries.dim(2)
         precondition(queries.shape == [1, 24, rows, 128] && (1...8).contains(rows) && history.count >= 1023)
@@ -109,7 +109,7 @@ enum Inkling2SpilledVector {
             MLXArray.zeros([24, rows, partitions, 1], dtype: .float32),
         ], axis: -1)
         try withError { error in
-            try history.forEachTile { range, keys, values in
+            try history.forEachTile(selectedPages: selectedPages) { range, keys, values in
                 state = update(
                     [queries, keys, values, projectedBias, sinks, state,
                      MLXArray([Int32(range.lowerBound), Int32(history.count)])],
