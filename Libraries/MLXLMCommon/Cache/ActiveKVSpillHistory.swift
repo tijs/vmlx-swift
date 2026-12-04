@@ -10,6 +10,7 @@ package final class ActiveKVSpillHistory {
     package let pageTokens: Int
     private let byteLimit: Int
     private let tracksKeyBounds: Bool
+    private var decodeSelectionEnabled = false
     private var keyBounds: [ActiveKVSpillKeyBounds] = []
     private var file: ActiveKVSpillFile?
     private var sealed: [ActiveKVSpillFile] = []
@@ -107,6 +108,11 @@ package final class ActiveKVSpillHistory {
         count += tokens
     }
 
+    /// Prefix restores start in prefill again, even if the source fork decoded.
+    func beginDecode() {
+        decodeSelectionEnabled = tracksKeyBounds
+    }
+
     /// Select cold pages for single-token attention, keeping the sink-adjacent
     /// first page, every page overlapping the relative-bias window, and the tail.
     package func selectPages(
@@ -114,7 +120,7 @@ package final class ActiveKVSpillHistory {
     ) throws -> IndexSet? {
         let pages = keyBounds.count
         let firstRecent = max(1, (max(0, count - recentTokens - 1)) / pageTokens)
-        guard tracksKeyBounds, coldPageBudget > 0, recentTokens > 0,
+        guard decodeSelectionEnabled, coldPageBudget > 0, recentTokens > 0,
               firstRecent <= pages, firstRecent - 1 > coldPageBudget,
               query.dim(0) == 1, query.dim(2) == 1,
               let bounds = keyBounds.first,

@@ -2852,6 +2852,11 @@ public struct TokenIterator: TokenIteratorProtocol {
             detail: "decode_ready"))
         if usesActiveSpill {
             activeKVSpillPrefillBytesRead = activeKVSpillUsage?.bytesRead ?? 0
+#if canImport(Darwin)
+            for layer in self.cache {
+                (layer as? any ActiveKVSpillHistoryProviding)?.activeKVSpillHistory?.beginDecode()
+            }
+#endif
         }
         MemoryStageTrace.log("prefill-complete", tokens: promptTokenCount)
         // The prefill-captured N-1 state is the only prompt checkpoint an
