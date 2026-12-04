@@ -9,7 +9,7 @@ package final class ActiveKVSpillHistory {
     private let directory: URL
     package let pageTokens: Int
     private let byteLimit: Int
-    private let tracksKeyBounds: Bool
+    private let coldPageBudget: Int
     private var decodeSelectionEnabled = false
     private var keyBounds: [ActiveKVSpillKeyBounds] = []
     private var file: ActiveKVSpillFile?
@@ -33,13 +33,13 @@ package final class ActiveKVSpillHistory {
 
     package init(
         directory: URL, pageTokens: Int, byteLimit: Int,
-        tracksKeyBounds: Bool = false
+        coldPageBudget: Int = 0
     ) {
         precondition(pageTokens > 0 && byteLimit > 0)
         self.directory = directory
         self.pageTokens = pageTokens
         self.byteLimit = byteLimit
-        self.tracksKeyBounds = tracksKeyBounds
+        self.coldPageBudget = max(0, coldPageBudget)
     }
 
     package func append(keys: MLXArray, values: MLXArray) throws {
@@ -86,7 +86,7 @@ package final class ActiveKVSpillHistory {
                     try error.check()
                     bytes.append(joinedValues[.ellipsis, start..<end, 0...].asData().data)
                     try error.check()
-                    let bounds = tracksKeyBounds ? ActiveKVSpillKeyBounds(keys: pageKeys) : nil
+                    let bounds = coldPageBudget > 0 ? ActiveKVSpillKeyBounds(keys: pageKeys) : nil
                     try error.check()
                     _ = try bytes.withUnsafeBytes(file.append)
                     if let bounds { keyBounds.append(bounds) }
@@ -110,13 +110,13 @@ package final class ActiveKVSpillHistory {
 
     /// Prefix restores start in prefill again, even if the source fork decoded.
     func beginDecode() {
-        decodeSelectionEnabled = tracksKeyBounds
+        decodeSelectionEnabled = coldPageBudget > 0
     }
 
     /// Select cold pages for single-token attention, keeping the sink-adjacent
     /// first page, every page overlapping the relative-bias window, and the tail.
     package func selectPages(
-        query: MLXArray, coldPageBudget: Int, recentTokens: Int
+        query: MLXArray, recentTokens: Int
     ) throws -> IndexSet? {
         let pages = keyBounds.count
         let firstRecent = max(1, (max(0, count - recentTokens - 1)) / pageTokens)
@@ -177,12 +177,12 @@ package final class ActiveKVSpillHistory {
     /// The bound limits descriptors even for indefinitely extended chats.
     package func fork(into empty: ActiveKVSpillHistory? = nil) -> ActiveKVSpillHistory? {
         guard (empty == nil || empty?.count == 0),
-              (empty == nil || (empty?.pageTokens == pageTokens && empty?.tracksKeyBounds == tracksKeyBounds)),
+              (empty == nil || (empty?.pageTokens == pageTokens && empty?.coldPageBudget == coldPageBudget)),
               sealed.count + (file == nil ? 0 : 1) <= 8 else { return nil }
         let target = ActiveKVSpillHistory(
             directory: empty?.directory ?? directory,
             pageTokens: pageTokens, byteLimit: empty?.byteLimit ?? byteLimit,
-            tracksKeyBounds: tracksKeyBounds)
+            coldPageBudget: coldPageBudget)
         let currentBytes = file.map { $0.pageCount * $0.pageBytes } ?? 0
         let totalBytes = inheritedBytes + currentBytes
         guard totalBytes <= target.byteLimit else { return nil }

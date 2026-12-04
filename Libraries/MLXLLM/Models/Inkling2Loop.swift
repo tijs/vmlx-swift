@@ -734,6 +734,17 @@ public final class Inkling2LoopModel:Module,LLMModel,KVCacheDimensionProvider,Th
     public let alignedVisitPrefixIdentity = UUID()
     public let configuration:Inkling2LoopConfiguration
     private let headProjectionCache = InklingHeadProjectionCache()
+#if canImport(Darwin)
+    private static let spillColdPageOverride = ProcessInfo.processInfo.environment[
+        "VMLX_INKLING_SPILL_COLD_PAGES"].map { max(0, Int($0) ?? 0) }
+    public private(set) var activeKVSpillColdPageBudget = spillColdPageOverride ?? 0
+
+    /// Set the server's fallback before requesting spill geometry or creating caches.
+    /// A process with an explicit override keeps that value, including zero.
+    public func setDefaultActiveKVSpillColdPageBudget(_ pages: Int) {
+        activeKVSpillColdPageBudget = Self.spillColdPageOverride ?? max(0, pages)
+    }
+#endif
     private let boundedLocalKV = ProcessInfo.processInfo.environment["VMLX_INKLING_BOUNDED_LOCAL_KV"] != "0"
     @ModuleInfo(key:"language_model") var language:InklingLanguageModel
     public var preservesCheckpointParameterDTypes: Bool { true }
@@ -838,7 +849,7 @@ public final class Inkling2LoopModel:Module,LLMModel,KVCacheDimensionProvider,Th
             visit.sharedDepth = sharedDepth
             visit.spillHistory = ActiveKVSpillHistory(
                 directory: directory, pageTokens: pageTokens, byteLimit: byteLimit / globalVisits,
-                tracksKeyBounds: inklingSpillColdPageBudget > 0)
+                coldPageBudget: activeKVSpillColdPageBudget)
             return visit
         }
     }
@@ -922,7 +933,7 @@ extension Inkling2LoopModel: ActiveKVSpillModel {
         let scoreTile = text.heads * step * page * MemoryLayout<Float>.size * 4
         return ActiveKVSpillGeometry(
             pageTokens: page, prefillStepSize: step, diskBytesPerToken: globalToken * global,
-            residentBytesPerToken: inklingSpillColdPageBudget > 0 ? (globalToken + 128) * global / page : 0,
+            residentBytesPerToken: activeKVSpillColdPageBudget > 0 ? (globalToken + 128) * global / page : 0,
             fixedResidentBytes: localBytes + pageAndStaging + scoreTile)
     }
 }

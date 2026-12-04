@@ -3,9 +3,6 @@ import Foundation
 import MLX
 import MLXLMCommon
 
-let inklingSpillColdPageBudget = max(0, Int(
-    ProcessInfo.processInfo.environment["VMLX_INKLING_SPILL_COLD_PAGES"] ?? "") ?? 0)
-
 /// Evaluate global Inkling attention without materializing full-history KV.
 /// Convolution state and local visits are owned by the original visit caches.
 func inklingSpilledAttention(
@@ -27,7 +24,7 @@ func inklingSpilledAttention(
                 queries: queries, projected: projected, sinks: sinks, history: history, extent: extent)
         }
         let selected = try history.selectPages(
-            query: queries, coldPageBudget: inklingSpillColdPageBudget, recentTokens: extent)
+            query: queries, recentTokens: extent)
         if Inkling2SpilledVector.supports(queries: queries, keys: keys, values: values, count: history.count) {
             return try Inkling2SpilledVector.attention(
                 queries: queries, projectedBias: projected[.ellipsis, ..<extent].asType(queries.dtype),

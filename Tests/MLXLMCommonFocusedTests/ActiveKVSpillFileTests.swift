@@ -133,26 +133,31 @@ final class ActiveKVSpillFileTests: XCTestCase {
         try withDirectory { directory in
             try Device.withDefaultDevice(.cpu) {
                 let history = ActiveKVSpillHistory(
-                    directory: directory, pageTokens: 2, byteLimit: 256, tracksKeyBounds: true)
+                    directory: directory, pageTokens: 2, byteLimit: 256, coldPageBudget: 1)
                 let keys = MLXArray([0, 0, 1, 1, 10, 9, 2, 2, 0] as [Float], [1, 1, 9, 1])
                 try history.append(keys: keys, values: keys)
                 let dense = ActiveKVSpillHistory(directory: directory, pageTokens: 2, byteLimit: 256)
                 XCTAssertNil(history.fork(into: dense))
                 let fork = try XCTUnwrap(history.fork())
                 let query = MLXArray([Float(1)], [1, 1, 1, 1])
-                XCTAssertNil(try fork.selectPages(query: query, coldPageBudget: 1, recentTokens: 2))
+                XCTAssertNil(try fork.selectPages(query: query, recentTokens: 2))
                 fork.beginDecode()
                 let restored = try XCTUnwrap(fork.fork())
-                XCTAssertNil(try restored.selectPages(query: query, coldPageBudget: 1, recentTokens: 2))
-                let reversed = try fork.selectPages(query: -query, coldPageBudget: 1, recentTokens: 2)
+                XCTAssertNil(try restored.selectPages(query: query, recentTokens: 2))
+                let reversed = try fork.selectPages(query: -query, recentTokens: 2)
                 XCTAssertEqual(reversed, IndexSet([0, 1, 3, 4]))
-                let selected = try fork.selectPages(query: query, coldPageBudget: 1, recentTokens: 2)
+                let selected = try fork.selectPages(query: query, recentTokens: 2)
                 XCTAssertEqual(selected, IndexSet([0, 2, 3, 4]))
                 var ranges: [Range<Int>] = []
                 try fork.forEachTile(selectedPages: selected) { range, _, _ in ranges.append(range) }
                 XCTAssertEqual(ranges, [0..<2, 4..<6, 6..<8, 8..<9])
                 XCTAssertEqual(fork.bytesRead, 48)
-                XCTAssertNil(try fork.selectPages(query: query, coldPageBudget: 4, recentTokens: 2))
+                let wider = ActiveKVSpillHistory(
+                    directory: directory, pageTokens: 2, byteLimit: 256, coldPageBudget: 4)
+                XCTAssertNil(fork.fork(into: wider))
+                try wider.append(keys: keys, values: keys)
+                wider.beginDecode()
+                XCTAssertNil(try wider.selectPages(query: query, recentTokens: 2))
             }
         }
     }
