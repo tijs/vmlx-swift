@@ -397,6 +397,26 @@ final class Inkling2LoopTests: XCTestCase {
         }
     }
 
+    func testAffineQ2ExpertGatherMatchesDequantizedMatmul() throws {
+        try Device.withDefaultDevice(.cpu) {
+            let projection = InklingExpertProjection(input: 64, output: 2, experts: 2,
+                quant: .init(groupSize: 64, bits: 2, mode: "affine"))
+            // Repeat the four codes 0,1,2,3 in each packed word. Different
+            // scales and nonzero biases make a wrong expert or omitted bias visible.
+            let weights = MLXArray(Array(repeating: UInt32(0xe4e4e4e4), count: 16), [2, 2, 4])
+            let scales = MLXArray([Float(0.25), 0.5, 1, 2], [2, 2, 1]).asType(.bfloat16)
+            let biases = MLXArray([Float(-1), 0.5, 2, -3], [2, 2, 1]).asType(.bfloat16)
+            try projection.update(parameters: ModuleParameters.unflattened(
+                ["weight": weights, "scales": scales, "biases": biases]), verify: .all)
+            let input = MLXArray.ones([1, 1, 1, 64], dtype: .bfloat16)
+            let indices = MLXArray([UInt32(1), 0], [1, 2])
+            let dense = dequantized(weights, scales: scales, biases: biases, groupSize: 64, bits: 2)
+            let expected = gatherMM(input.asType(.float32), dense.asType(.float32).swappedAxes(-1, -2),
+                                    rhsIndices: indices).asType(.bfloat16)
+            XCTAssertEqual(difference(projection(input, indices), expected), 0)
+        }
+    }
+
     func testAuthoredResidualReciprocalPreservesBF16RoutingInput() throws {
         guard ProcessInfo.processInfo.environment["VMLX_INKLING_METAL_FIXTURE"] == "1" else {
             throw XCTSkip("Opt in only in an exclusive safe Metal window")

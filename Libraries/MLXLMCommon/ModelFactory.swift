@@ -461,13 +461,15 @@ public func loadModelContainer(
     from directory: URL,
     using tokenizerLoader: any TokenizerLoader,
     configuration: ModelConfiguration,
-    loadConfiguration: LoadConfiguration
+    loadConfiguration: LoadConfiguration,
+    factory: (any ModelFactory)? = nil
 ) async throws -> ModelContainer {
     let context = try await loadModel(
         from: directory,
         using: tokenizerLoader,
         configuration: configuration,
-        loadConfiguration: loadConfiguration)
+        loadConfiguration: loadConfiguration,
+        factory: factory)
     let container = ModelContainer(context: context)
     return container
 }
@@ -492,7 +494,8 @@ public func loadModel(
     from directory: URL,
     using tokenizerLoader: any TokenizerLoader,
     configuration: ModelConfiguration,
-    loadConfiguration: LoadConfiguration
+    loadConfiguration: LoadConfiguration,
+    factory: (any ModelFactory)? = nil
 ) async throws -> ModelContext {
     // 1. Inspect bundle once.
     var loadTiming = ModelLoadTiming(scope: "runtime")
@@ -584,7 +587,11 @@ public func loadModel(
                 try await NativeMTPActivation.$manualDepthOverride.withValue(
                     loadConfiguration.nativeMTPManualDepth
                 ) {
-                    try await load {
+                    if let factory {
+                        return try await factory.load(
+                            from: loadDirectory, using: tokenizerLoader, configuration: configuration)
+                    }
+                    return try await load {
                         try await $0.load(
                             from: loadDirectory,
                             using: tokenizerLoader,

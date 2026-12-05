@@ -78,6 +78,8 @@ public struct Inkling2LoopConfiguration: Decodable, Sendable {
     let text: Text
     static let embeddingPath = "language_model.model.embed_tokens"
     static let headPath = "language_model.lm_head"
+    private static let expertProjections = ["gate_proj", "up_proj", "down_proj"]
+    private static let attentionProjections = ["q_proj", "k_proj", "v_proj", "r_proj", "o_proj", "gate_proj"]
     let quantization: [String: Quant]
     public enum ContractError: Error, CustomStringConvertible {
         case invalid(String)
@@ -98,7 +100,8 @@ public struct Inkling2LoopConfiguration: Decodable, Sendable {
         var qs: [String: Quant] = [:]
         if c.contains(.quantization) {
             let q = try c.nestedContainer(keyedBy: Key.self, forKey: .quantization)
-            for key in q.allKeys where !["group_size", "bits", "mode"].contains(key.stringValue) {
+            for key in q.allKeys where !["group_size", "bits", "mode"].contains(key.stringValue)
+                && !key.stringValue.hasPrefix("vision_tower.") {
                 qs[key.stringValue] = try q.decode(Quant.self, forKey: key)
             }
         }
@@ -124,6 +127,23 @@ public struct Inkling2LoopConfiguration: Decodable, Sendable {
             l.coreStart % t.block == 0, l.coreEnd % t.block == 0,
             l.passes == 3, !l.variable, l.gateRank > 0
         else { throw ContractError.invalid("unsupported or malformed fixed three-pass text topology") }
+        let expectedExperts = Set((0..<t.layers).flatMap { layer in
+            Self.expertProjections.map { Self.expertPath(layer: layer, projection: $0) }
+        })
+        if qs.values.contains(where: { $0.mode == "affine" && $0.bits != 4 }) {
+            let expectedAttention = Set((0..<t.layers).flatMap { layer in
+                Self.attentionProjections.map { Self.attentionPath(layer: layer, projection: $0) }
+            })
+            let expected = expectedExperts.union(expectedAttention).union([Self.embeddingPath, Self.headPath])
+            guard Set(qs.keys) == expected, t.hidden % 64 == 0, t.intermediate % 64 == 0,
+                  ((t.heads % 64) * (t.headDim % 64)) % 64 == 0,
+                  ((t.localHeads % 64) * (t.localHeadDim % 64)) % 64 == 0,
+                  qs.allSatisfy({ path, q in
+                      q.mode == "affine" && q.groupSize == 64 && q.bits == (expectedExperts.contains(path) ? 2 : 8)
+                  })
+            else { throw ContractError.invalid("incomplete or unsupported affine Q2/Q8 text quantization map") }
+            return
+        }
         for path in [Self.embeddingPath, Self.headPath] {
             if let q = qs.removeValue(forKey: path) {
                 guard q.mode == "affine", q.bits == 4, q.groupSize == 64, t.hidden % 64 == 0 else {
@@ -142,14 +162,20 @@ public struct Inkling2LoopConfiguration: Decodable, Sendable {
             guard t.hidden % 32 == 0, t.intermediate % 32 == 0 else {
                 throw ContractError.invalid("native expert dimensions must be divisible by 32")
             }
-            let expected = Set((0..<t.layers).flatMap { i in
-                ["gate_proj", "up_proj", "down_proj"].map { "language_model.model.layers.\(i).mlp.switch_mlp.\($0)" }
-            })
-            guard Set(qs.keys) == expected else { throw ContractError.invalid("incomplete native expert quantization map") }
+            guard Set(qs.keys) == expectedExperts else { throw ContractError.invalid("incomplete native expert quantization map") }
         }
     }
     func expertQuant(layer: Int, projection: String) -> Quant? {
-        quantization["language_model.model.layers.\(layer).mlp.switch_mlp.\(projection)"]
+        quantization[Self.expertPath(layer: layer, projection: projection)]
+    }
+    func attentionQuant(layer: Int, projection: String) -> Quant? {
+        quantization[Self.attentionPath(layer: layer, projection: projection)]
+    }
+    private static func expertPath(layer: Int, projection: String) -> String {
+        "language_model.model.layers.\(layer).mlp.switch_mlp.\(projection)"
+    }
+    private static func attentionPath(layer: Int, projection: String) -> String {
+        "language_model.model.layers.\(layer).self_attn.\(projection)"
     }
 }
 
@@ -422,16 +448,27 @@ final class InklingAttention: Module {
     @ModuleInfo(key:"v_sconv") var valueConvolution: Module
     let t: Inkling2LoopConfiguration.Text, local: Bool
     let heads: Int, kvHeads: Int, dim: Int, extent: Int
-    init(_ t: Inkling2LoopConfiguration.Text, layer: Int) {
+    init(_ c: Inkling2LoopConfiguration, layer: Int) {
+        let t = c.text
         self.t=t; local=t.sliding(layer); heads=local ? t.localHeads:t.heads
         kvHeads=local ? t.localKVHeads:t.kvHeads; dim=local ? t.localHeadDim:t.headDim
         extent=local ? t.window:t.relativeExtent
-        _q.wrappedValue=Linear(t.hidden,heads*dim,bias:false)
-        _k.wrappedValue=Linear(t.hidden,kvHeads*dim,bias:false)
-        _v.wrappedValue=Linear(t.hidden,kvHeads*dim,bias:false)
-        _r.wrappedValue=Linear(t.hidden,heads*t.relativeDim,bias:false)
-        _o.wrappedValue=Linear(heads*dim,t.hidden,bias:false)
-        _gate.wrappedValue=Linear(t.hidden,heads*dim,bias:false)
+        func projection(_ name: String, input: Int, output: Int) -> Linear {
+            guard let quant = c.attentionQuant(layer: layer, projection: name) else {
+                return Linear(input, output, bias: false)
+            }
+            return QuantizedLinear(
+                weight: .zeros([output, input * quant.bits / 32], dtype: .uint32),
+                scales: .zeros([output, input / quant.groupSize], dtype: .bfloat16),
+                biases: .zeros([output, input / quant.groupSize], dtype: .bfloat16),
+                groupSize: quant.groupSize, bits: quant.bits)
+        }
+        _q.wrappedValue = projection("q_proj", input: t.hidden, output: heads * dim)
+        _k.wrappedValue = projection("k_proj", input: t.hidden, output: kvHeads * dim)
+        _v.wrappedValue = projection("v_proj", input: t.hidden, output: kvHeads * dim)
+        _r.wrappedValue = projection("r_proj", input: t.hidden, output: heads * t.relativeDim)
+        _o.wrappedValue = projection("o_proj", input: heads * dim, output: t.hidden)
+        _gate.wrappedValue = projection("gate_proj", input: t.hidden, output: heads * dim)
         _sink.wrappedValue=Linear(t.hidden,heads,bias:false)
         _qScale.wrappedValue = .ones([heads,dim]); _relScale.wrappedValue = .ones([heads,t.relativeDim])
         _relProjection.wrappedValue = .zeros([t.relativeDim,extent])
@@ -527,19 +564,29 @@ func inklingBandedMask(relative: MLXArray, projection: MLXArray, offset: Int, co
 final class InklingExpertProjection: Module {
     @ParameterInfo var weight: MLXArray
     @ParameterInfo var scales: MLXArray?
+    @ParameterInfo var biases: MLXArray?
     @ParameterInfo(key:"weight_scale_2") var outer: MLXArray?
     let quant: Inkling2LoopConfiguration.Quant?
     init(input:Int,output:Int,experts:Int,quant:Inkling2LoopConfiguration.Quant?) {
         self.quant=quant
         if let quant {
             _weight.wrappedValue = .zeros([experts,output,input*quant.bits/32],dtype:.uint32)
-            _scales.wrappedValue = .zeros([experts,output,input/quant.groupSize],dtype:.uint8)
+            let metadataShape = [experts, output, input / quant.groupSize]
+            _scales.wrappedValue = .zeros(metadataShape, dtype: quant.mode == "affine" ? .bfloat16 : .uint8)
+            if quant.mode == "affine" {
+                _biases.wrappedValue = .zeros(metadataShape, dtype: .bfloat16)
+            }
             if quant.mode=="nvfp4" { _outer.wrappedValue = .ones([experts],dtype:.float32) }
         } else { _weight.wrappedValue = .zeros([experts,output,input]) }
         super.init()
     }
     func callAsFunction(_ x:MLXArray,_ indices:MLXArray,sortedIndices:Bool = false)->MLXArray {
         guard let quant else { return gatherMM(x,weight.swappedAxes(-1,-2),rhsIndices:indices) }
+        if quant.mode == "affine" {
+            return gatherQuantizedMM(x, weight, scales: scales!, biases: biases, rhsIndices: indices,
+                transpose: true, groupSize: quant.groupSize, bits: quant.bits, mode: .affine,
+                sortedIndices: sortedIndices)
+        }
         let mode:QuantizationMode=quant.mode=="nvfp4" ? .nvfp4:.mxfp8
         if let outer {
             if Device.defaultDevice().deviceType == .gpu {
@@ -636,7 +683,7 @@ final class InklingDecoderLayer:Module {
     init(_ c:Inkling2LoopConfiguration,layer:Int) {
         let t=c.text;local=t.sliding(layer);boundary=layer%t.block==0
         if layer>0 { _attentionInput.wrappedValue=InklingAttentionResidual(t,queries:local ? 1:3) }
-        _mlpInput.wrappedValue=InklingAttentionResidual(t);_attention.wrappedValue=InklingAttention(t,layer:layer)
+        _mlpInput.wrappedValue=InklingAttentionResidual(t);_attention.wrappedValue=InklingAttention(c,layer:layer)
         _mlp.wrappedValue=InklingMoE(c,layer:layer)
         if local { _localNorm.wrappedValue=RMSNorm(dimensions:t.hidden,eps:t.eps) }
         else { _qNorm.wrappedValue=RMSNorm(dimensions:t.hidden,eps:t.eps);_kNorm.wrappedValue=RMSNorm(dimensions:t.hidden,eps:t.eps);_vNorm.wrappedValue=RMSNorm(dimensions:t.hidden,eps:t.eps) }
@@ -872,12 +919,31 @@ public final class Inkling2LoopModel:Module,LLMModel,KVCacheDimensionProvider,Th
         }
     }
     public func sanitizeWeights(_ weights:[String:MLXArray],metadata:[String:String]) throws ->[String:MLXArray] {
-        // Published target bundle is already sanitized. Only its explicitly
-        // separate vision tower is outside this first text-only envelope.
+        // mlx-vlm's affine export uses different names for identical loop
+        // controller matrices and the FP32 message query bank. The strict
+        // shape and dtype checks below still apply to every renamed tensor.
+        var aliases: [String: String] = [:]
+        if configuration.expertQuant(layer: 0, projection: "gate_proj")?.mode == "affine" {
+            aliases["language_model.model.message_queries"] = "language_model.model.message_input.query"
+            for layer in configuration.text.loop.coreStart..<configuration.text.loop.coreEnd {
+                let prefix = "language_model.model.layers.\(layer)."
+                for (source, target) in [("attn", "q"), ("k", "k"), ("v", "v"), ("mlp", "mlp")] {
+                    for (tensor, projection) in [("down_weight", "down_proj"), ("forget_weight", "forget_gate_proj"),
+                                                 ("gain_weight", "message_gate_proj")] {
+                        aliases[prefix + "controllers.\(source).\(tensor)"] =
+                            prefix + "\(target)_message_gate.\(projection).weight"
+                    }
+                }
+            }
+        }
         let expected=Dictionary(uniqueKeysWithValues:parameters().flattened())
         var out:[String:MLXArray]=[:]
-        for (key,value) in weights {
+        for (source,value) in weights {
+            let key = aliases[source] ?? source
             if key.hasPrefix("vision_tower.") { continue }
+            guard out[key] == nil else {
+                throw Inkling2LoopConfiguration.ContractError.invalid("duplicate checkpoint tensor \(key)")
+            }
             guard let placeholder=expected[key],value.shape==placeholder.shape else {
                 throw Inkling2LoopConfiguration.ContractError.invalid("unexpected/malformed checkpoint tensor \(key) \(value.shape)")
             }
@@ -885,9 +951,7 @@ public final class Inkling2LoopModel:Module,LLMModel,KVCacheDimensionProvider,Th
                 guard value.dtype==placeholder.dtype else { throw Inkling2LoopConfiguration.ContractError.invalid("packed dtype mismatch at \(key)") }
             } else {
                 guard value.dtype.isFloatingPoint else { throw Inkling2LoopConfiguration.ContractError.invalid("floating dtype required at \(key)") }
-                if [Inkling2LoopConfiguration.headPath, Inkling2LoopConfiguration.embeddingPath].contains(where: {
-                    key == $0 + ".scales" || key == $0 + ".biases"
-                }) {
+                if placeholder.dtype == .bfloat16 && (key.hasSuffix(".scales") || key.hasSuffix(".biases")) {
                     guard value.dtype == .bfloat16 else {
                         throw Inkling2LoopConfiguration.ContractError.invalid("expected BF16 affine metadata at \(key)")
                     }
