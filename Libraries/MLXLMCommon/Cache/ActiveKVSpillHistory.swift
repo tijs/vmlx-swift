@@ -186,6 +186,50 @@ package final class ActiveKVSpillHistory {
         return selected(best.map(\.page))
     }
 
+    /// Stream selected, complete pages whose last token has zero relative bias
+    /// into a bounded native K/V slab. Returns the pages still to be visited
+    /// by forEachTile (including the partial tail). No slots survive the call.
+    /// A slab has shape [slots, 2, heads, pageTokens, width]; starts are the
+    /// original absolute positions, not positions in the compact buffer.
+    package func forEachFarSlab(
+        selectedPages: IndexSet, recentTokens: Int,
+        _ consume: ([Int], MLXArray) throws -> Void
+    ) throws -> IndexSet {
+        guard let layout, layout.keyShape == layout.valueShape,
+              layout.keyShape[0] == 1, layout.keyType == layout.valueType,
+              recentTokens > 0 else { return selectedPages }
+        let pageBytes = layout.keyBytes + layout.valueBytes
+        let capacity = min(4, (16 << 20) / pageBytes)
+        let farEnd = max(0, count - recentTokens) / pageTokens
+        guard capacity > 0, farEnd > 0 else { return selectedPages }
+        var remaining = selectedPages
+        var pageBase = 0
+        for segment in sealed + (file.map { [$0] } ?? []) {
+            let segmentEnd = pageBase + segment.pageCount
+            let end = min(segmentEnd, farEnd)
+            guard pageBase < end else { break }
+            var pages = selectedPages.intersection(IndexSet(integersIn: pageBase..<end)).makeIterator()
+            while let first = pages.next() {
+                var ids = [first]
+                while ids.count < capacity, let next = pages.next() { ids.append(next) }
+                var bytes = Data(count: ids.count * pageBytes)
+                try bytes.withUnsafeMutableBytes { (buffer: UnsafeMutableRawBufferPointer) in
+                    for (slot, page) in ids.enumerated() {
+                        let range = (slot * pageBytes)..<((slot + 1) * pageBytes)
+                        try segment.read(page: page - pageBase,
+                                         into: UnsafeMutableRawBufferPointer(rebasing: buffer[range]))
+                        bytesRead += UInt64(pageBytes)
+                    }
+                }
+                let shape = [ids.count, 2] + Array(layout.keyShape.dropFirst())
+                try consume(ids.map { $0 * pageTokens }, MLXArray(bytes, shape, dtype: layout.keyType))
+                for page in ids { remaining.remove(page) }
+            }
+            pageBase = segmentEnd
+        }
+        return remaining
+    }
+
     /// The consumer must evaluate anything it needs from this tile before it
     /// returns. Ranges use absolute key positions, including the resident tail.
     package func forEachTile(

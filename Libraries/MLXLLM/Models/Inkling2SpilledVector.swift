@@ -11,6 +11,9 @@ enum Inkling2SpilledVector {
     private static let usesDefaultPartitionCount =
         ProcessInfo.processInfo.environment["MLX_SDPA_BLOCKS"] == nil
 
+    private static let farSlabEnabled =
+        ProcessInfo.processInfo.environment["VMLX_INKLING_SPILL_GATHER"] == "1"
+
     static func supports(queries: MLXArray, keys: MLXArray, values: MLXArray, count: Int) -> Bool {
         let rows = queries.dim(2)
         guard usesDefaultPartitionCount, count >= 1023, count < Int(Int32.max),
@@ -35,43 +38,46 @@ enum Inkling2SpilledVector {
             int line = head * ROWS + row;
             int kvHead = head / 3;
             int base = (line * PARTITIONS + partition) * 130;
-            int length = keys_shape[2];
-            int start = page[0], total = page[1];
-            int end = start + length;
-            int offset = (partition + PARTITIONS - start % PARTITIONS) % PARTITIONS;
+            int length = keys_shape[SLAB ? 3 : 2];
+            int total = page[1];
             float q[4], numerator[4];
             for (int col = 0; col < 4; ++col) {
                 q[col] = 0.08838834764831845f * float(query[line * 128 + lane * 4 + col]);
                 numerator[col] = prior[base + lane * 4 + col];
             }
             float peak = prior[base + 128], sum = prior[base + 129];
-            for (int key = start + offset; key < end + int(end == total); key += PARTITIONS) {
-                bool sink = key == total;
-                int distance = total - ROWS + row - key;
-                float mask = 0.0f;
-                if (sink) {
-                    mask = float(sinks[line]);
-                } else if (distance < 0) {
-                    mask = float(bfloat(-1e30f));
-                } else if (distance < bias_shape[3]) {
-                    mask = float(bias[line * bias_shape[3] + distance]);
-                }
-                if (!(mask >= -3.38953139e+38f)) continue;
-                int stride = (kvHead * length + key - start) * 128 + lane * 4;
-                float score = 0.0f;
-                for (int col = 0; col < 4; ++col) {
-                    score = fma(q[col], sink ? 0.0f : float(keys[stride + col]), score);
-                }
-                score = simd_sum(score) + mask;
-                float maximum = max(peak, score);
-                float factor = fast::exp(peak - maximum);
-                float weight = fast::exp(score - maximum);
-                peak = maximum;
-                sum = fma(sum, factor, weight);
-                for (int col = 0; col < 4; ++col) {
-                    float value = sink ? 0.0f : float(values[stride + col]);
-                    // Match the contraction used by the prebuilt vector kernel.
-                    numerator[col] = fma(weight, value, numerator[col] * factor);
+            for (int slot = 0; slot < (SLAB ? keys_shape[0] : 1); ++slot) {
+                int start = SLAB ? page[2 + slot] : page[0];
+                int end = start + length;
+                int offset = (partition + PARTITIONS - start % PARTITIONS) % PARTITIONS;
+                for (int key = start + offset; key < end + int(end == total); key += PARTITIONS) {
+                    bool sink = key == total;
+                    int distance = total - ROWS + row - key;
+                    float mask = 0.0f;
+                    if (sink) {
+                        mask = float(sinks[line]);
+                    } else if (distance < 0) {
+                        mask = float(bfloat(-1e30f));
+                    } else if (distance < bias_shape[3]) {
+                        mask = float(bias[line * bias_shape[3] + distance]);
+                    }
+                    if (!(mask >= -3.38953139e+38f)) continue;
+                    int stride = ((SLAB ? slot * 16 : 0) * length + kvHead * length + key - start) * 128 + lane * 4;
+                    float score = 0.0f;
+                    for (int col = 0; col < 4; ++col) {
+                        score = fma(q[col], sink ? 0.0f : float(keys[stride + col]), score);
+                    }
+                    score = simd_sum(score) + mask;
+                    float maximum = max(peak, score);
+                    float factor = fast::exp(peak - maximum);
+                    float weight = fast::exp(score - maximum);
+                    peak = maximum;
+                    sum = fma(sum, factor, weight);
+                    for (int col = 0; col < 4; ++col) {
+                        float value = sink ? 0.0f : (SLAB ? float(keys[stride + 8 * length * 128 + col]) : float(values[stride + col]));
+                        // Match the contraction used by the prebuilt vector kernel.
+                        numerator[col] = fma(weight, value, numerator[col] * factor);
+                    }
                 }
             }
             if (lane == 0) {
@@ -96,7 +102,7 @@ enum Inkling2SpilledVector {
 
     static func attention(
         queries: MLXArray, projectedBias: MLXArray, sinks: MLXArray,
-        history: ActiveKVSpillHistory, selectedPages: IndexSet? = nil
+        history: ActiveKVSpillHistory, selectedPages: IndexSet? = nil, gatherFar: Bool? = nil
     ) throws -> MLXArray {
         let rows = queries.dim(2)
         precondition(queries.shape == [1, 24, rows, 128] && (1...8).contains(rows) && history.count >= 1023)
@@ -109,15 +115,24 @@ enum Inkling2SpilledVector {
             MLXArray.zeros([24, rows, partitions, 1], dtype: .float32),
         ], axis: -1)
         try withError { error in
-            try history.forEachTile(selectedPages: selectedPages) { range, keys, values in
+            func consume(_ slab: Bool, _ keys: MLXArray, _ values: MLXArray, _ positions: [Int32]) throws {
                 state = update(
-                    [queries, keys, values, projectedBias, sinks, state,
-                     MLXArray([Int32(range.lowerBound), Int32(history.count)])],
-                    template: templates, grid: (256, 3, rows * partitions),
-                    threadGroup: (32, 3, 1), outputShapes: [shape],
-                    outputDTypes: [.float32])[0]
+                    [queries, keys, values, projectedBias, sinks, state, MLXArray(positions)],
+                    template: templates + [("SLAB", slab)], grid: (256, 3, rows * partitions),
+                    threadGroup: (32, 3, 1), outputShapes: [shape], outputDTypes: [.float32])[0]
                 eval(state)
                 try error.check()
+            }
+            var remaining = selectedPages
+            if (gatherFar ?? farSlabEnabled), rows == 1, let selectedPages {
+                remaining = try history.forEachFarSlab(
+                    selectedPages: selectedPages, recentTokens: projectedBias.dim(3)
+                ) { starts, packed in
+                    try consume(true, packed, packed, [0, Int32(history.count)] + starts.map { Int32($0) })
+                }
+            }
+            try history.forEachTile(selectedPages: remaining) { range, keys, values in
+                try consume(false, keys, values, [Int32(range.lowerBound), Int32(history.count)])
             }
         }
         return try GPU.inklingPagedVectorMerge(

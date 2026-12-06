@@ -7,6 +7,75 @@ import XCTest
 @testable import MLXLLM
 
 final class InklingSpilledAttentionTests: XCTestCase {
+    func testFarSlabBoundOrderCancelAndForkIsolation() throws {
+        try Device.withDefaultDevice(.cpu) {
+            let history = ActiveKVSpillHistory(directory: FileManager.default.temporaryDirectory,
+                                               pageTokens: 2, byteLimit: 65536)
+            let initial = arange(20, dtype: .float32).reshaped([1, 1, 20, 1])
+            try history.append(keys: initial, values: -initial)
+            let fork = try XCTUnwrap(history.fork())
+            let newer = arange(20, 31, dtype: .float32).reshaped([1, 1, 11, 1])
+            try history.append(keys: newer, values: -newer)
+            try fork.append(keys: newer + 100, values: -newer - 100)
+            let selected = IndexSet([0, 2, 4, 5, 6, 8, 10, 11, 12, 13, 14, 15])
+            for (h, delta) in [(history, 0), (fork, 100)] {
+                // No partial scratch survives an interrupted consumer.
+                XCTAssertThrowsError(try h.forEachFarSlab(selectedPages: selected, recentTokens: 4) {
+                    _, _ in throw CancellationError()
+                }) { XCTAssertTrue($0 is CancellationError) }
+                var cold: [Int] = []
+                let before = h.bytesRead
+                let rest = try h.forEachFarSlab(selectedPages: selected, recentTokens: 4) { starts, slab in
+                    XCTAssertEqual(slab.shape, [starts.count, 2, 1, 2, 1])
+                    XCTAssertLessThanOrEqual(starts.count, 4)
+                    let packed = slab.asArray(Float.self)
+                    for (slot, start) in starts.enumerated() {
+                        let x = Float(start + (start >= 20 ? delta : 0))
+                        XCTAssertEqual(Array(packed[(4 * slot)..<(4 * slot + 4)]), [x, x + 1, -x, -x - 1])
+                    }
+                    cold += starts
+                }
+                XCTAssertEqual(cold, [0, 4, 8, 10, 12, 16, 20, 22, 24])
+                XCTAssertEqual(rest, IndexSet([13, 14, 15]))
+                XCTAssertEqual(h.bytesRead - before, UInt64(cold.count * 16))
+            }
+        }
+    }
+
+    func testFarSlabMatchesSelectedTiledAttentionAtBiasAndTailBoundariesOnM1Max() throws {
+        try XCTSkipUnless(GPU.deviceInfo().architecture == "applegpu_g13s")
+        try Device.withDefaultDevice(.gpu) {
+            let history = ActiveKVSpillHistory(directory: FileManager.default.temporaryDirectory,
+                                               pageTokens: 256, byteLimit: 32 << 20)
+            let query = cos(arange(24 * 128, dtype: .float32) * Float(0.031))
+                .reshaped([1, 24, 1, 128]).asType(.bfloat16)
+            let bias = sin(arange(24 * 1024, dtype: .float32) * Float(0.017))
+                .reshaped([1, 24, 1, 1024]).asType(.bfloat16)
+            let sinks = sin(arange(24, dtype: .float32)).reshaped([1, 24, 1, 1]).asType(.bfloat16)
+            for count in [4095, 4096, 4097] {
+                let n = count - history.count
+                let pos = arange(8 * n * 128, dtype: .float32)
+                let keys = sin(pos * Float(0.003)).reshaped([1, 8, n, 128]).asType(.bfloat16)
+                let values = cos(pos * Float(0.013)).reshaped([1, 8, n, 128]).asType(.bfloat16)
+                try history.append(keys: keys, values: values)
+                var selected = IndexSet(integersIn: 0..<(count / 256 + 1))
+                selected.subtract(IndexSet([1, 4, 7, 9]))
+                let b0 = history.bytesRead
+                func output(_ gather: Bool) throws -> Data {
+                    try withError {
+                        try Inkling2SpilledVector.attention(queries: query, projectedBias: bias, sinks: sinks,
+                            history: history, selectedPages: selected, gatherFar: gather).asData().data
+                    }
+                }
+                let reference = try output(false)
+                let b1 = history.bytesRead
+                XCTAssertEqual(try output(true), reference, "gathered decode changed at count=\(count)")
+                XCTAssertGreaterThan(b1, b0)
+                XCTAssertEqual(history.bytesRead - b1, b1 - b0)
+            }
+        }
+    }
+
     func testPagedVectorMatchesNativeMaskedDecodeOnM1Max() throws {
         try XCTSkipUnless(GPU.deviceInfo().architecture == "applegpu_g13s")
         try XCTSkipUnless(ProcessInfo.processInfo.environment["MLX_SDPA_BLOCKS"] == nil)
