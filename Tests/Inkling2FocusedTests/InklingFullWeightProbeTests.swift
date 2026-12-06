@@ -28,8 +28,9 @@ final class InklingFullWeightProbeTests: XCTestCase {
         try checkpoint()
         try Device.withDefaultDevice(.gpu) {
             let directory = URL(fileURLWithPath: modelPath)
-            let config = try JSONDecoder().decode(Inkling2LoopConfiguration.self,
-                from: Data(contentsOf: directory.appendingPathComponent("config.json")))
+            let configData = try Data(contentsOf: directory.appendingPathComponent("config.json"))
+            let config = try JSONDecoder().decode(Inkling2LoopConfiguration.self, from: configData)
+            let base = try JSONDecoder().decode(BaseConfiguration.self, from: configData)
             let ids = try JSONDecoder().decode([Int].self, from: Data(contentsOf: URL(fileURLWithPath: tokenPath)))
             guard !ids.isEmpty, ids.count + 8 <= 4096,
                 ids.allSatisfy({ 0 <= $0 && $0 < config.text.unpaddedVocab }) else {
@@ -44,8 +45,19 @@ final class InklingFullWeightProbeTests: XCTestCase {
                 throw NSError(domain: "InklingProbe", code: 3)
             }
             let model = Inkling2LoopModel(config)
-            try loadWeights(modelDirectory: directory, model: model)
+            // Match LLMModelFactory: do not infer a second quantization layout
+            // from packed vocabulary rows when the bundle declares its own.
+            try loadWeights(modelDirectory: directory, model: model,
+                            perLayerQuantization: base.perLayerQuantization)
             eval(model)
+            let probeShape = model.language.model.embed(MLXArray([Int32(ids[0])])).shape
+            record["loaded_embedding_shape"] = probeShape
+            try checkpoint()
+            guard probeShape == [1, config.text.hidden] else {
+                throw NSError(domain: "InklingProbe", code: 6, userInfo: [
+                    NSLocalizedDescriptionKey: "Loaded embedding row has shape \(probeShape); refusing invalid raw oracle"
+                ])
+            }
             let tokens = MLXArray(ids.map(Int32.init), [1, ids.count])
             let cache = model.newCache(parameters: nil)
             var logits = model(tokens, cache: cache)[0..., -1, 0...]
