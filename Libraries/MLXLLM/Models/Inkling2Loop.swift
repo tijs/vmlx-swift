@@ -212,6 +212,7 @@ public final class Inkling2VisitCache: BaseKVCache, ActiveKVSpillCache {
         super.init()
     }
 
+    var cartridgePolicy: String { "window=\(window ?? 0);sharedDepth=\(sharedDepth);indexed=\(indexedHistory)" }
     var convolutions: [MLXArray?] = Array(repeating: nil, count: 4)
     // Generic chunked prefill evaluates the cache through Evaluatable, not
     // through its serialized state getter. Include every owned backing array.
