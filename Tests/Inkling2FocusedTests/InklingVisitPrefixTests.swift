@@ -5,6 +5,20 @@ import MLXLLM
 import XCTest
 
 final class InklingVisitPrefixTests: XCTestCase {
+    func testProfileWindowAndStepAreBothRequired() {
+        typealias Policy = CacheCoordinatorConfig.VisitPrefixPolicy
+        XCTAssertTrue(Policy.standard.admits(step: 128, tokens: 4096))
+        XCTAssertFalse(Policy.standard.admits(step: 128, tokens: 4097))
+        XCTAssertFalse(Policy.standard.admits(step: 16, tokens: 2048))
+        XCTAssertTrue(Policy.compact4K.admits(step: 16, tokens: 4096))
+        XCTAssertFalse(Policy.compact4K.admits(step: 16, tokens: 4097))
+        XCTAssertFalse(Policy.compact4K.admits(step: 128, tokens: 2048))
+        XCTAssertTrue(Policy.vocabularyQ4At8K.admits(step: 128, tokens: 8192))
+        XCTAssertTrue(Policy.vocabularyQ4At8K.admits(step: 256, tokens: 4097))
+        XCTAssertFalse(Policy.vocabularyQ4At8K.admits(step: 256, tokens: 8193))
+        XCTAssertFalse(Policy.vocabularyQ4At8K.admits(step: 16, tokens: 2048))
+    }
+
     func testSnapshotIsolationClearAndBudget() throws {
         try Device.withDefaultDevice(.cpu) {
             let owner = UUID()

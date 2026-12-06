@@ -2683,8 +2683,8 @@ public struct TokenIterator: TokenIteratorProtocol {
         if let visitCoordinator, let visitModel {
             let length = visitModel.alignedVisitPrefixLength
             let step = effectiveParameters.prefillStepSize
-            if [128, 256].contains(step), length.isMultiple(of: step),
-               promptTokenCount > length, promptTokenCount <= 4096,
+            if visitCoordinator.config.visitPrefixPolicy.admits(step: step, tokens: promptTokenCount),
+               length.isMultiple(of: step), promptTokenCount > length,
                input.cachePromptIntent == .generation, input.cacheRestorePolicy == .standard,
                !input.hasMediaContent, input.text.mask == nil, !input.requiresPostPrepareCacheKey,
                self.cache.count == 48, self.cache.allSatisfy({ $0.offset == 0 }),

@@ -35,6 +35,21 @@ public struct CacheCoordinatorConfig: Sendable {
     /// Keep one aligned recurrent prompt state instead of paged or disk KV.
     public var useAlignedVisitSnapshots = false
 
+    /// Select the qualified visit-step and prompt window. Default preserves the
+    /// original behavior for other clients. This does not enable a cache tier.
+    public enum VisitPrefixPolicy: Sendable {
+        case standard, compact4K, vocabularyQ4At8K
+
+        package func admits(step: Int, tokens: Int) -> Bool {
+            switch self {
+            case .standard: (step == 128 || step == 256) && tokens <= 4096
+            case .compact4K: step == 16 && tokens <= 4096
+            case .vocabularyQ4At8K: (step == 128 || step == 256) && tokens <= 8192
+            }
+        }
+    }
+    public var visitPrefixPolicy: VisitPrefixPolicy = .standard
+
     /// Whether the on-disk L2 cache (SQLite + safetensors) is enabled.
     public var enableDiskCache: Bool
 
