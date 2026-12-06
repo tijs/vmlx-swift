@@ -32,7 +32,10 @@ final class InklingFullWeightProbeTests: XCTestCase {
             let config = try JSONDecoder().decode(Inkling2LoopConfiguration.self, from: configData)
             let base = try JSONDecoder().decode(BaseConfiguration.self, from: configData)
             let ids = try JSONDecoder().decode([Int].self, from: Data(contentsOf: URL(fileURLWithPath: tokenPath)))
-            guard !ids.isEmpty, ids.count + 8 <= 4096,
+            let budget = Int(env["VMLX_INKLING_PROBE_MAX_GREEDY"] ?? "8") ?? 0
+            let stop = env["VMLX_INKLING_PROBE_STOP_ID"].flatMap(Int.init)
+            guard (8...256).contains(budget), stop.map({ (0..<config.text.unpaddedVocab).contains($0) }) ?? true,
+                !ids.isEmpty, ids.count + budget <= 4096,
                 ids.allSatisfy({ 0 <= $0 && $0 < config.text.unpaddedVocab }) else {
                 throw NSError(domain: "InklingProbe", code: 2)
             }
@@ -119,18 +122,23 @@ final class InklingFullWeightProbeTests: XCTestCase {
             }
             var greedy: [Int] = []
             record["status"] = "running"
-            for step in 0..<8 {
+            record["greedy_limit"] = budget
+            for step in 0..<budget {
                 eval(logits)
                 guard all(isFinite(logits)).item(Bool.self) else {
                     throw NSError(domain: "InklingProbe", code: 5)
                 }
                 let next = argMax(logits, axis: -1).item(Int.self)
                 greedy.append(next)
-                try save(arrays: ["logits": logits], url: output.appendingPathComponent(String(format: "logits-%02d.safetensors", step)))
+                // Keep all generated IDs, but bound vocabulary-wide logit dumps.
+                if step < 8 {
+                    try save(arrays: ["logits": logits], url: output.appendingPathComponent(String(format: "logits-%02d.safetensors", step)))
+                }
                 record["greedy_ids"] = greedy
                 record["cache_offsets"] = cache.map(\.offset)
                 try checkpoint()
-                if step < 7 {
+                if step >= 7, let stop, greedy.contains(stop) { break }
+                if step + 1 < budget {
                     logits = model(MLXArray([Int32(next)], [1,1]), cache: cache)[0..., -1, 0...]
                 }
             }
