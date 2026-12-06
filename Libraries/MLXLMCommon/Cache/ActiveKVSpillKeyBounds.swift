@@ -17,6 +17,11 @@ struct ActiveKVSpillKeyBounds {
         upper = max(keys, axis: 2).asType(.float32).asArray(Float.self)
     }
 
+    func appendBounds(to values: inout [Float]) {
+        values.append(contentsOf: lower)
+        values.append(contentsOf: upper)
+    }
+
     var residentBytes: Int {
         (lower.count + upper.count) * MemoryLayout<Float>.size + MemoryLayout<Self>.stride
     }

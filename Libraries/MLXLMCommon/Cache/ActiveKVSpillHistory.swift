@@ -12,6 +12,10 @@ package final class ActiveKVSpillHistory {
     private let coldPageBudget: Int
     private var decodeSelectionEnabled = false
     private var keyBounds: [ActiveKVSpillKeyBounds] = []
+    private static let shadowMetal = ProcessInfo.processInfo.environment["VMLX_INKLING_SPILL_SELECTOR"] == "shadow"
+    private var metalIndex: ActiveKVSpillMetalIndex?
+    private var shadowDecisions = 0
+    private var shadowMismatches = 0
     private var file: ActiveKVSpillFile?
     private var sealed: [ActiveKVSpillFile] = []
     private var sealedPageCount = 0
@@ -135,6 +139,24 @@ package final class ActiveKVSpillHistory {
         let best = ranked.sorted {
             $0.score == $1.score ? $0.page < $1.page : $0.score > $1.score
         }.prefix(coldPageBudget)
+        if Self.shadowMetal, Device.defaultDevice().deviceType == .gpu {
+            // Never use shadow results for serving or let a kernel failure break the CPU control.
+            do {
+                if metalIndex?.pageCount != pages { metalIndex = ActiveKVSpillMetalIndex(bounds: keyBounds) }
+                let scores = try withError { metalIndex!.scores(query: query, firstRecent: firstRecent).asArray(Float.self) }
+                let indices = scores.indices.sorted { scores[$0] == scores[$1] ? $0 < $1 : scores[$0] > scores[$1] }
+                let ids = indices.prefix(coldPageBudget).map { $0 + 1 }
+                let matched = scores.allSatisfy(\.isFinite) && ids == best.map(\.page)
+                shadowDecisions += 1
+                if !matched { shadowMismatches += 1 }
+                if shadowDecisions == 1 || shadowDecisions % 64 == 0 || !matched {
+                    let error = zip(scores, ranked).map { abs($0 - $1.score) }.max() ?? 0
+                    RuntimeDiagnostics.write(Data("[Inkling] spill-shadow n=\(shadowDecisions) mismatches=\(shadowMismatches) maxScoreError=\(error)\n".utf8))
+                }
+            } catch {
+                RuntimeDiagnostics.write(Data("[Inkling] spill-shadow error=\(error)\n".utf8))
+            }
+        }
         var selected = IndexSet(integersIn: firstRecent..<(pages + 1))
         selected.insert(0)
         for candidate in best { selected.insert(candidate.page) }
@@ -205,7 +227,7 @@ package final class ActiveKVSpillHistory {
     }
 
     var keyBoundBytes: Int {
-        keyBounds.reduce(0) { $0 + $1.residentBytes }
+        keyBounds.reduce(metalIndex?.packed.nbytes ?? 0) { $0 + $1.residentBytes }
     }
 
     package var storedBytes: Int {
