@@ -14,6 +14,7 @@ package final class ActiveKVSpillHistory {
     private var keyBounds: [ActiveKVSpillKeyBounds] = []
     private static let selectorMode = ProcessInfo.processInfo.environment["VMLX_INKLING_SPILL_SELECTOR"]
     private var metalIndex: ActiveKVSpillMetalIndex?
+    private var farSlabReported = false
     private var shadowDecisions = 0
     private var shadowMismatches = 0
     private var file: ActiveKVSpillFile?
@@ -223,6 +224,10 @@ package final class ActiveKVSpillHistory {
                 }
                 let shape = [ids.count, 2] + Array(layout.keyShape.dropFirst())
                 try consume(ids.map { $0 * pageTokens }, MLXArray(bytes, shape, dtype: layout.keyType))
+                if !farSlabReported {
+                    farSlabReported = true
+                    RuntimeDiagnostics.write(Data("[Inkling] spill-far-slab active: slots=\(ids.count) bytes=\(bytes.count)\n".utf8))
+                }
                 for page in ids { remaining.remove(page) }
             }
             pageBase = segmentEnd
