@@ -230,7 +230,8 @@ extension InklingFullWeightProbeTests {
                 // Match chunking: new prefix + common file span + replay tail. No dense-vs-chunked confound.
                 _ = try forward(old[..<seam],original); _ = try forward(old[seam..<end],original)
                 _ = try forward(ids[..<seam],updated); _ = try forward(ids[..<seam],control); _ = try forward(ids[seam..<end],control)
-                for (src,dst) in zip(original,updated) {
+                for (source,destination) in zip(original,updated) {
+                    guard let src=source as? Inkling2VisitCache, let dst=destination as? Inkling2VisitCache else {throw C.Failure.incompatible}
                     let a=src.state,b=dst.state
                     // This deliberately narrow prototype excludes rolled local windows and unequal offsets.
                     guard a.count==6,b.count==6,a[0].dim(2)==end,b[0].dim(2)==seam else {throw C.Failure.incompatible}
