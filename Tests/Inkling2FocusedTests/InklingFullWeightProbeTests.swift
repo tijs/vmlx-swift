@@ -61,10 +61,12 @@ final class InklingFullWeightProbeTests: XCTestCase {
                     NSLocalizedDescriptionKey: "Loaded embedding row has shape \(probeShape); refusing invalid raw oracle"
                 ])
             }
+#if canImport(CryptoKit) && canImport(Darwin)
             if env["VMLX_INKLING_CARTRIDGE_PROBE"] == "1" {
                 try cartridgeProbe(model, ids: ids, directory: directory, output: output, env: env)
                 return
             }
+#endif
             let tokens = MLXArray(ids.map(Int32.init), [1, ids.count])
             let cache = model.newCache(parameters: nil)
             var logits = model(tokens, cache: cache)[0..., -1, 0...]
@@ -152,6 +154,7 @@ final class InklingFullWeightProbeTests: XCTestCase {
     }
 }
 
+#if canImport(CryptoKit) && canImport(Darwin)
 extension InklingFullWeightProbeTests {
     /// Real-model research probe. The public model path never accepts changed-prefix cartridges.
     fileprivate func cartridgeProbe(_ model: Inkling2LoopModel, ids: [Int], directory: URL,
@@ -229,3 +232,4 @@ extension InklingFullWeightProbeTests {
         try JSONSerialization.data(withJSONObject:record,options:[.prettyPrinted,.sortedKeys]).write(to:output.appendingPathComponent("cartridge-result.json"),options:.atomic)
     }
 }
+#endif

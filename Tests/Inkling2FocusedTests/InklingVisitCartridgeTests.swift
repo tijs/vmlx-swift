@@ -1,3 +1,4 @@
+#if canImport(CryptoKit) && canImport(Darwin)
 import Foundation
 import MLX
 import MLXLMCommon
@@ -33,3 +34,4 @@ final class InklingVisitCartridgeTests: XCTestCase {
         }
     }
 }
+#endif
