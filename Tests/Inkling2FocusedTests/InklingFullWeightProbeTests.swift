@@ -186,8 +186,11 @@ extension InklingFullWeightProbeTests {
         let prefix = Array(ids.dropLast(4)), tail = ids.suffix(4), id = try identity(prefix)
         let raw = model.newCache(parameters:nil), start=now(); _ = try forward(prefix[...],raw)
         let prefill=now()-start, t1=now(); let (bytes, receipt) = try C.capture(raw,identity:id)
-        let packed=now()-t1, url=output.appendingPathComponent("private-cartridge")
-        let t2=now(); try C.publish(bytes,to:url); defer {try? FileManager.default.removeItem(at:url)}
+        let packed=now()-t1
+        let tmp = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at:tmp,withIntermediateDirectories:false,attributes:[.posixPermissions:0o700])
+        defer { try? FileManager.default.removeItem(at:tmp) }
+        let url=tmp.appendingPathComponent("private-cartridge"), t2=now(); try C.publish(bytes,to:url)
         let write=now()-t2
         let reference = try trace(forward(tail,raw),raw)
         var mounts: [[String:Any]]=[]
@@ -201,9 +204,22 @@ extension InklingFullWeightProbeTests {
             mounts.append(["source":disk ? "disk":"ram","mount_s":latency,"ids_equal":result.0==reference.0,
                            "first_8_logits_bit_exact":result.1==reference.1])
         }
+        // Isolate reuse cost through the first generated ID. A warm file read
+        // is not claimed to be a cold physical SSD read. Alternate order.
+        var samples = [String:[Double]]()
+        for pass in 0..<10 {
+            let order = pass.isMultiple(of:2) ? ["raw","ram","file"] : ["file","ram","raw"]
+            for mode in order {
+                let t=now(), fresh=model.newCache(parameters:nil)
+                if mode=="raw" { _=try forward(prefix[...],fresh) }
+                else { try C.mount(mode=="file" ? C.read(url,receipt:receipt) : bytes,receipt:receipt,expected:id,fresh:fresh) }
+                let next=try forward(tail,fresh); let first=argMax(next,axis:-1).item(Int.self)
+                samples[mode,default:[]].append(now()-t);XCTAssertEqual(first,reference.0.first)
+            }
+        }
         var record:[String:Any]=["status":"completed", "prefix_tokens":prefix.count,"tail":4,"raw_prefix_s":prefill,
                                  "encode_s":packed,"write_s":write,"cartridge_bytes":bytes.count,"payload_sha256":receipt.sha256,
-                                 "greedy_ids":reference.0,"logit_sha256":reference.1,"mounts":mounts]
+                                 "greedy_ids":reference.0,"logit_sha256":reference.1,"mounts":mounts,"warm_to_first_id_s":samples]
         if let sourcePath=env["VMLX_INKLING_SPLICE_SOURCE"], let seam=Int(env["VMLX_INKLING_SPLICE_SEAM"] ?? "") {
             let old = try JSONDecoder().decode([Int].self,from:Data(contentsOf:URL(fileURLWithPath:sourcePath)))
             guard ids.count==old.count, seam>0, ids[..<seam] != old[..<seam], ids[seam...] == old[seam...] else { throw C.Failure.incompatible }
