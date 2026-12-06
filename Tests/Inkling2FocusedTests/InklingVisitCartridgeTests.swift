@@ -30,8 +30,23 @@ final class InklingVisitCartridgeTests: XCTestCase {
             var corrupt = data; corrupt[corrupt.count-1] ^= 1
             for invalid in [corrupt, Data(data.dropLast())] { let empty = fresh(); XCTAssertThrowsError(try Cartridge.mount(invalid,receipt:receipt,expected:id,fresh:empty)); XCTAssertTrue(empty.allSatisfy { $0.state.isEmpty }) }
             for wrong in [identity([2,5,8]), identity([2,4,8],"bob")] { XCTAssertThrowsError(try Cartridge.mount(data,receipt:receipt,expected:wrong,fresh:fresh())) }
+            let wrongPolicy = (0..<48).map { _ in Inkling2VisitCache(window:1) }
+            XCTAssertThrowsError(try Cartridge.mount(data,receipt:receipt,expected:id,fresh:wrongPolicy));XCTAssertTrue(wrongPolicy.allSatisfy{$0.state.isEmpty})
+            let short = dir.appendingPathComponent("truncated")
+            try Data(data.dropLast()).write(to:short); XCTAssertThrowsError(try Cartridge.read(short,receipt:receipt))
             XCTAssertThrowsError(try Cartridge.mount(data,receipt:receipt,expected:id,fresh:original))
         }
     }
+    func testPrecancelledPublicationLeavesNoFile() async throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at:dir,withIntermediateDirectories:false);defer {try? FileManager.default.removeItem(at:dir)}
+        let task = Task {
+            withUnsafeCurrentTask { $0?.cancel() }
+            try Cartridge.publish(Data([1,2]),to:dir.appendingPathComponent("visible"))
+        }
+        do { try await task.value; XCTFail("published after cancellation") } catch is CancellationError {}
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath:dir.path),[])
+    }
+
 }
 #endif
