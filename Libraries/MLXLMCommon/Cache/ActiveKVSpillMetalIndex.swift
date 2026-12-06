@@ -42,6 +42,37 @@ struct ActiveKVSpillMetalIndex {
                 ? metal::precise::divide(dot, magnitude) : as_type<float>(0xff800000u);
             """)
 
+    // One writer, bounded by the released 24-page budget (max 32 here).
+    // Deterministic insertion in page order: exact ties retain the lower ID.
+    // Only K integers cross back to the file reader. A zero is the invalid
+    // sentinel; real candidates start at page 1. No unordered atomic top-k.
+    private static let ranking = MLXFast.metalKernel(
+        name: "inkling_spill_rank_v1", inputNames: ["s"], outputNames: ["ids"], source: """
+            int pages[K]; float values[K]; int used = 0;
+            for (int i = 0; i < s_shape[0]; ++i) {
+                float x = s[i];
+                if ((as_type<uint>(x) & 0x7fffffffu) >= 0x7f800000u) {
+                    for (int j = 0; j < K; ++j) ids[j] = 0;
+                    return;
+                }
+                int j = used;
+                while (j > 0 && x > values[j - 1]) {
+                    if (j < K) { pages[j] = pages[j - 1]; values[j] = values[j - 1]; }
+                    --j;
+                }
+                if (j < K) { pages[j] = i + 1; values[j] = x; }
+                if (used < K) ++used;
+            }
+            for (int j = 0; j < K; ++j) ids[j] = pages[j];
+            """)
+
+    func rankedIDs(query: MLXArray, firstRecent: Int, budget: Int) -> MLXArray {
+        precondition((1...32).contains(budget) && budget < firstRecent)
+        return Self.ranking([scores(query: query, firstRecent: firstRecent)],
+            template: [("K", budget)], grid: (1, 1, 1), threadGroup: (1, 1, 1),
+            outputShapes: [[budget]], outputDTypes: [.int32])[0]
+    }
+
     func scores(query: MLXArray, firstRecent: Int) -> MLXArray {
         let rows = firstRecent - 1
         let qHeads = query.dim(1)

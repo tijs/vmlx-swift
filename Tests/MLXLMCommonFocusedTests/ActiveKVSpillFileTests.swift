@@ -187,6 +187,36 @@ final class ActiveKVSpillFileTests: XCTestCase {
         }
     }
 
+    func testMetalRankingMatchesCPUIncludingCutoffTies() throws {
+        try Device.withDefaultDevice(.gpu) {
+            let query = MLXArray((0..<24*128).map { Float(($0 % 9) - 4) }, [1, 24, 1, 128])
+            let values = query.asArray(Float.self)
+            var bounds = [ActiveKVSpillKeyBounds]()
+            for page in 0..<38 {
+                // Repeated rows deliberately put exact ties at the cutoff.
+                let k = (0..<8*2*128).map { Float((($0 + page % 7) % 29) - 14) }
+                bounds.append(ActiveKVSpillKeyBounds(keys: MLXArray(k, [1, 8, 2, 128])))
+            }
+            let index = ActiveKVSpillMetalIndex(bounds: bounds)
+            let oracle = bounds.dropFirst().map { $0.score(values, group: 3) }
+            let scores = try withError { index.scores(query: query, firstRecent: 38).asArray(Float.self) }
+            XCTAssertEqual(scores, oracle)
+            for budget in [1, 8, 24, 32] {
+                let expected = oracle.indices.sorted {
+                    oracle[$0] == oracle[$1] ? $0 < $1 : oracle[$0] > oracle[$1]
+                }.prefix(budget).map { Int32($0 + 1) }
+                let ids = try withError { index.rankedIDs(query: query, firstRecent: 38,
+                    budget: budget).asArray(Int32.self) }
+                XCTAssertEqual(ids, expected)
+            }
+            for invalid in [query * 0, query * Float.nan] {
+                let ids = try withError { index.rankedIDs(query: invalid, firstRecent: 38,
+                    budget: 1).asArray(Int32.self) }
+                XCTAssertEqual(ids, [0])
+            }
+        }
+    }
+
     private func withDirectory(_ body: (URL) throws -> Void) throws {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)

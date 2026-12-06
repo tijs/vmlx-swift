@@ -12,7 +12,7 @@ package final class ActiveKVSpillHistory {
     private let coldPageBudget: Int
     private var decodeSelectionEnabled = false
     private var keyBounds: [ActiveKVSpillKeyBounds] = []
-    private static let shadowMetal = ProcessInfo.processInfo.environment["VMLX_INKLING_SPILL_SELECTOR"] == "shadow"
+    private static let selectorMode = ProcessInfo.processInfo.environment["VMLX_INKLING_SPILL_SELECTOR"]
     private var metalIndex: ActiveKVSpillMetalIndex?
     private var shadowDecisions = 0
     private var shadowMismatches = 0
@@ -130,6 +130,32 @@ package final class ActiveKVSpillHistory {
               let bounds = keyBounds.first,
               query.dim(1) % bounds.heads == 0, query.dim(3) == bounds.width else { return nil }
 
+        // All modes intentionally retain full-history prefill and recent pages.
+        func selected(_ ids: [Int]) -> IndexSet {
+            var set = IndexSet(integersIn: firstRecent..<(pages + 1))
+            set.insert(0)
+            ids.forEach { set.insert($0) }
+            return set
+        }
+        let useDevice = Self.selectorMode != nil && coldPageBudget <= 32
+            && Device.defaultDevice().deviceType == .gpu
+        if useDevice && Self.selectorMode == "metal" {
+            do {
+                if metalIndex?.pageCount != pages { metalIndex = ActiveKVSpillMetalIndex(bounds: keyBounds) }
+                let ids = try withError { metalIndex!.rankedIDs(query: query, firstRecent: firstRecent,
+                    budget: coldPageBudget).asArray(Int32.self).map(Int.init) }
+                guard ids.allSatisfy({ (1..<firstRecent).contains($0) }),
+                      Set(ids).count == coldPageBudget else { return nil }
+                shadowDecisions += 1
+                if shadowDecisions == 1 {
+                    RuntimeDiagnostics.write(Data("[Inkling] spill-metal active: compact page IDs\n".utf8))
+                }
+                return selected(ids)
+            } catch {
+                // No I/O has occurred. The original host implementation remains usable.
+                RuntimeDiagnostics.write(Data("[Inkling] spill-metal CPU fallback: \(error)\n".utf8))
+            }
+        }
         let values = try withError { query.asType(.float32).asArray(Float.self) }
         guard values.allSatisfy(\.isFinite) else { return nil }
         let queryHeads = query.dim(1)
@@ -139,13 +165,13 @@ package final class ActiveKVSpillHistory {
         let best = ranked.sorted {
             $0.score == $1.score ? $0.page < $1.page : $0.score > $1.score
         }.prefix(coldPageBudget)
-        if Self.shadowMetal, Device.defaultDevice().deviceType == .gpu {
+        if useDevice && Self.selectorMode == "shadow" {
             // Never use shadow results for serving or let a kernel failure break the CPU control.
             do {
                 if metalIndex?.pageCount != pages { metalIndex = ActiveKVSpillMetalIndex(bounds: keyBounds) }
                 let scores = try withError { metalIndex!.scores(query: query, firstRecent: firstRecent).asArray(Float.self) }
-                let indices = scores.indices.sorted { scores[$0] == scores[$1] ? $0 < $1 : scores[$0] > scores[$1] }
-                let ids = indices.prefix(coldPageBudget).map { $0 + 1 }
+                let ids = try withError { metalIndex!.rankedIDs(query: query, firstRecent: firstRecent,
+                    budget: coldPageBudget).asArray(Int32.self).map(Int.init) }
                 let matched = scores.allSatisfy(\.isFinite) && ids == best.map(\.page)
                 shadowDecisions += 1
                 if !matched { shadowMismatches += 1 }
@@ -157,10 +183,7 @@ package final class ActiveKVSpillHistory {
                 RuntimeDiagnostics.write(Data("[Inkling] spill-shadow error=\(error)\n".utf8))
             }
         }
-        var selected = IndexSet(integersIn: firstRecent..<(pages + 1))
-        selected.insert(0)
-        for candidate in best { selected.insert(candidate.page) }
-        return selected
+        return selected(best.map(\.page))
     }
 
     /// The consumer must evaluate anything it needs from this tile before it
