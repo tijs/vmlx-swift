@@ -61,6 +61,10 @@ final class InklingFullWeightProbeTests: XCTestCase {
                     NSLocalizedDescriptionKey: "Loaded embedding row has shape \(probeShape); refusing invalid raw oracle"
                 ])
             }
+            if env["VMLX_INKLING_CARTRIDGE_PROBE"] == "1" {
+                try cartridgeProbe(model, ids: ids, directory: directory, output: output, env: env)
+                return
+            }
             let tokens = MLXArray(ids.map(Int32.init), [1, ids.count])
             let cache = model.newCache(parameters: nil)
             var logits = model(tokens, cache: cache)[0..., -1, 0...]
@@ -145,5 +149,83 @@ final class InklingFullWeightProbeTests: XCTestCase {
             record["status"] = "completed"
             try checkpoint()
         }
+    }
+}
+
+extension InklingFullWeightProbeTests {
+    /// Real-model research probe. The public model path never accepts changed-prefix cartridges.
+    fileprivate func cartridgeProbe(_ model: Inkling2LoopModel, ids: [Int], directory: URL,
+                                    output: URL, env: [String:String]) throws {
+        typealias C = InklingVisitCartridge
+        func now() -> Double { ProcessInfo.processInfo.systemUptime }
+        func identity(_ prefix: [Int]) throws -> C.Identity {
+            func hash(_ name: String) throws -> String { C.digest(try Data(contentsOf:directory.appendingPathComponent(name))) }
+            return try .init(model:hash("checksums.json"),tokenizer:hash("tokenizer.json"),template:hash("chat_template.jinja"),
+                             precision:model.cacheStorageDTypeIdentity ?? "unknown",computation:model.cacheComputationIdentity ?? "unknown",
+                             owner:"synthetic-cartridge-test",tokens:prefix.map(Int32.init))
+        }
+        func forward(_ input: ArraySlice<Int>, _ cache: [KVCache]) throws -> MLXArray {
+            guard !input.isEmpty else { throw C.Failure.incompatible }
+            return try withError { let l = model(MLXArray(input.map(Int32.init),[1,input.count]),cache:cache)[0..., -1, 0...]; eval(l); return l }
+        }
+        func trace(_ initial: MLXArray, _ cache: [KVCache]) throws -> ([Int],[String]) {
+            var l = initial, ids:[Int]=[], hashes:[String]=[]
+            for i in 0..<256 {
+                try Task.checkCancellation()
+                guard all(isFinite(l)).item(Bool.self) else { throw C.Failure.malformed }
+                let tok = argMax(l,axis:-1).item(Int.self); ids.append(tok)
+                if i < 8 { hashes.append(C.digest(l.asData().data)) }
+                if tok == 200006 { return (ids,hashes) }
+                l = try forward([tok][...],cache)
+            }
+            throw C.Failure.incompatible
+        }
+        let prefix = Array(ids.dropLast(4)), tail = ids.suffix(4), id = try identity(prefix)
+        let raw = model.newCache(parameters:nil), start=now(); _ = try forward(prefix[...],raw)
+        let prefill=now()-start, t1=now(); let (bytes, receipt) = try C.capture(raw,identity:id)
+        let packed=now()-t1, url=output.appendingPathComponent("private-cartridge")
+        let t2=now(); try C.publish(bytes,to:url); defer {try? FileManager.default.removeItem(at:url)}
+        let write=now()-t2
+        let reference = try trace(forward(tail,raw),raw)
+        var mounts: [[String:Any]]=[]
+        for disk in [false,true,true] {
+            let t=now(), fresh=model.newCache(parameters:nil)
+            let input = disk ? try C.read(url,receipt:receipt) : bytes
+            try C.mount(input,receipt:receipt,expected:id,fresh:fresh)
+            let latency=now()-t
+            let result = try trace(forward(tail,fresh),fresh)
+            XCTAssertEqual(result.0,reference.0); XCTAssertEqual(result.1,reference.1)
+            mounts.append(["source":disk ? "disk":"ram","mount_s":latency,"ids_equal":result.0==reference.0,
+                           "first_8_logits_bit_exact":result.1==reference.1])
+        }
+        var record:[String:Any]=["status":"completed", "prefix_tokens":prefix.count,"tail":4,"raw_prefix_s":prefill,
+                                 "encode_s":packed,"write_s":write,"cartridge_bytes":bytes.count,"payload_sha256":receipt.sha256,
+                                 "greedy_ids":reference.0,"logit_sha256":reference.1,"mounts":mounts]
+        if let sourcePath=env["VMLX_INKLING_SPLICE_SOURCE"], let seam=Int(env["VMLX_INKLING_SPLICE_SEAM"] ?? "") {
+            let old = try JSONDecoder().decode([Int].self,from:Data(contentsOf:URL(fileURLWithPath:sourcePath)))
+            guard ids.count==old.count, seam>0, ids[..<seam] != old[..<seam], ids[seam...] == old[seam...] else { throw C.Failure.incompatible }
+            var rows:[[String:Any]]=[]
+            for keep in [64,32,16,8,4] {
+                let end=ids.count-keep; guard end-seam>=4 else {continue}
+                let original=model.newCache(parameters:nil), updated=model.newCache(parameters:nil), control=model.newCache(parameters:nil)
+                // Match chunking: new prefix + common file span + replay tail. No dense-vs-chunked confound.
+                _ = try forward(old[..<seam],original); _ = try forward(old[seam..<end],original)
+                _ = try forward(ids[..<seam],updated); _ = try forward(ids[..<seam],control); _ = try forward(ids[seam..<end],control)
+                for (src,dst) in zip(original,updated) {
+                    let a=src.state,b=dst.state
+                    // This deliberately narrow prototype excludes rolled local windows and unequal offsets.
+                    guard a.count==6,b.count==6,a[0].dim(2)==end,b[0].dim(2)==seam else {throw C.Failure.incompatible}
+                    dst.state=(0..<2).map { concatenated([b[$0],a[$0][.ellipsis,seam..<end,0...]],axis:2) } + Array(a[2...]); dst.metaState=src.metaState
+                }
+                let l=try forward(ids[end...],updated), r=try forward(ids[end...],control)
+                let delta=max(abs(l-r)).item(Float.self), same=l.asData().data==r.asData().data
+                let got=try trace(l,updated),want=try trace(r,control)
+                let mismatch=zip(got.0,want.0).enumerated().first(where:{ $0.element.0 != $0.element.1 })?.offset
+                rows.append(["tail":keep,"seam":seam,"max_abs_logit_delta":delta,"initial_logits_bit_exact":same,
+                             "greedy_ids":got.0,"raw_ids":want.0,"first_greedy_mismatch":mismatch ?? (got.0.count==want.0.count ? -1 : min(got.0.count,want.0.count))])
+            }
+            record["changed_prefix_splice"]=rows
+        }
+        try JSONSerialization.data(withJSONObject:record,options:[.prettyPrinted,.sortedKeys]).write(to:output.appendingPathComponent("cartridge-result.json"),options:.atomic)
     }
 }
