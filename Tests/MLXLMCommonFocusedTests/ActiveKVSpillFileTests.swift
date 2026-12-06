@@ -162,6 +162,31 @@ final class ActiveKVSpillFileTests: XCTestCase {
         }
     }
 
+    func testGroupedSelectorTiesNearTiesAndDenseFallback() throws {
+        try withDirectory { directory in
+            try Device.withDefaultDevice(.cpu) {
+                // Two KV heads, two query heads per KV head. Candidate pages
+                // 1 and 2 tie on head 1; page 3 differs by exactly one ULP.
+                let a: [Float] = [0, 0, 0, 0, 0, 0, 0]
+                let b: [Float] = [0, -4, -4, -Float(4).nextUp, 0, 0, 0]
+                let keys = MLXArray(a + b, [1, 2, 7, 1])
+                let h = ActiveKVSpillHistory(directory: directory, pageTokens: 1,
+                    byteLimit: 1024, coldPageBudget: 1)
+                try h.append(keys: keys, values: keys)
+                let q = MLXArray([0, 0, 0, -1] as [Float], [1, 4, 1, 1])
+                h.beginDecode()
+                // firstRecent = 3 or 4, respectively. Page 7 designates the tail.
+                XCTAssertEqual(try h.selectPages(query: q, recentTokens: 3), IndexSet([0, 1, 3, 4, 5, 6, 7]))
+                XCTAssertEqual(try h.selectPages(query: q, recentTokens: 2), IndexSet([0, 3, 4, 5, 6, 7]))
+                XCTAssertNil(try h.selectPages(query: q, recentTokens: 6))
+                XCTAssertNil(try h.selectPages(query: q * 0, recentTokens: 2))
+                XCTAssertNil(try h.selectPages(query: q * Float.nan, recentTokens: 2))
+                XCTAssertNil(try h.selectPages(query: MLXArray.ones([1, 3, 1, 1]), recentTokens: 2))
+                XCTAssertNil(try h.selectPages(query: MLXArray.ones([1, 4, 2, 1]), recentTokens: 2))
+            }
+        }
+    }
+
     private func withDirectory(_ body: (URL) throws -> Void) throws {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
