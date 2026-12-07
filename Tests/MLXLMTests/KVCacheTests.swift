@@ -12,6 +12,44 @@ private let cacheCreators: [@Sendable () -> any KVCache] = [
     { MambaCache() },
 ]
 
+@Test("resident KV growth keeps logical rows and surviving values intact")
+func testBoundedResidentKVGrowth() {
+    let mlxTestLock = lockSerializedMLXTest()
+    defer { mlxTestLock.unlock() }
+
+    let cache = KVCacheSimple()
+    cache.step = 4
+    for row in 0 ..< 20 {
+        let keys = MLXArray([Float(row)]).reshaped(1, 1, 1, 1)
+        let (liveKeys, _) = cache.update(keys: keys, values: keys)
+        #expect(liveKeys.dim(2) == row + 1)
+        #expect(liveKeys.asArray(Float.self) == (0 ... row).map(Float.init))
+    }
+
+    let expectedCapacity =
+        ProcessInfo.processInfo.environment["VMLX_BOUNDED_KV_GROWTH"] == "1" ? 32 : 20
+    #expect(cache.innerState().first?.dim(2) == expectedCapacity)
+}
+
+@Test("bounded KV growth drops unused reserved rows at aligned offsets",
+      .enabled(if: ProcessInfo.processInfo.environment["VMLX_BOUNDED_KV_GROWTH"] == "1"))
+func testBoundedKVAlignedChunkGrowth() {
+    let mlxTestLock = lockSerializedMLXTest()
+    defer { mlxTestLock.unlock() }
+
+    for cache in [KVCacheSimple(), QSAKVCache()] {
+        cache.step = 4
+        cache.reserveRows(until: 32)
+        let prefix = MLXArray((0 ..< 4).map(Float.init)).reshaped(1, 1, 4, 1)
+        _ = cache.update(keys: prefix, values: -prefix)
+        let chunk = MLXArray((4 ..< 36).map(Float.init)).reshaped(1, 1, 32, 1)
+        let (k, v) = cache.update(keys: chunk, values: -chunk)
+        #expect(k.asArray(Float.self) == (0 ..< 36).map(Float.init))
+        #expect(v.asArray(Float.self) == (0 ..< 36).map { -Float($0) })
+        #expect(cache.innerState().prefix(2).map { $0.dim(2) } == [48, 48])
+    }
+}
+
 @Test(
     .serialized,
     arguments: cacheCreators)
@@ -380,4 +418,16 @@ func testQuantizedAttentionAdditiveMaskMatchesReference() {
     eval(output, reference)
 
     #expect(allClose(output, reference, rtol: 0.05, atol: 0.01).item(Bool.self))
+}
+
+@Test("compacting a ring keeps sink rows and trimming a wrapped ring does not rewind it")
+func testWrappedRingWithKeptPrefix() {
+    let lock = lockSerializedMLXTest()
+    defer { lock.unlock() }
+    let ring = RotatingKVCache(maxSize: 8, keep: 2, step: 4)
+    let rows = MLXArray(0..<12).reshaped(1, 1, 12, 1)
+    _ = ring.update(keys: rows, values: rows)
+    ring.compactToWindow()
+    #expect(ring.state[0].asArray(Int32.self) == [0, 1, 6, 7, 8, 9, 10, 11])
+    #expect(!ring.isTrimmable && ring.trim(10) == 0 && ring.offset == 12)
 }

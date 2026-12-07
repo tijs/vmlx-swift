@@ -251,6 +251,49 @@ struct FlashPersistentDiskContinuationTests {
         }
     }
 
+    // A plain Linear subclass computes the same projection but deliberately falls
+    // outside keyProjection's exact-type allowlist. This gives the connected
+    // model an independent full-QK reference without changing process flags.
+    private final class FullIndexProjection: Linear {}
+
+    @Test("short QSA preserves connected logits and cache across budget−1, budget and budget+1",
+          .enabled(if: Qwen4ExpQSARuntime.shortKeyOnly))
+    func shortQSAConnectedBudgetBoundary() throws {
+        try MLXMetalTestLock.withLock {
+            try withFixture { model in
+                let leaves = model.leafModules().flattened().filter { $0.0.hasSuffix(".index_qk_proj") }
+                try #require(leaves.count == 1)
+                let (path, module) = leaves[0]
+                let projection = try #require(module as? Linear)
+                try #require(type(of: projection) == Linear.self && projection.bias == nil)
+
+                func observe() throws -> ([SubmissionTensor], [[SubmissionCache]]) {
+                    let cache = model.newCache(parameters: nil)
+                    let qsa = try #require(cache.last as? QSAKVCache)
+                    var token: Int32 = 0
+                    var logits: [SubmissionTensor] = [], states: [[SubmissionCache]] = []
+                    for end in [31, 32, 33, 34] {
+                        let ids = end == 31 ? Array(Int32(2)...Int32(32)) : [token]
+                        let output = model(MLXArray(ids).reshaped(1, ids.count), cache: cache)
+                        MLX.eval(output, cache)
+                        let last = output[0, -1]
+                        token = last.argMax().item(Int32.self)
+                        #expect(qsa.offset == end && qsa.indexerKeys?.dim(1) == end)
+                        logits.append(SubmissionTensor(last))
+                        states.append(cache.map(SubmissionCache.init))
+                    }
+                    return (logits, states)
+                }
+                let (fastLogits, fastCache) = try observe()
+                let generic = FullIndexProjection(weight: projection.weight, bias: nil)
+                model.update(modules: ModuleChildren.unflattened([(path, generic)]))
+                let (fullLogits, fullCache) = try observe()
+                #expect(fastLogits == fullLogits)
+                #expect(fastCache == fullCache)
+            }
+        }
+    }
+
     @Test("early submission preserves exact mixed-quant logits and GDN/QSA/PLE continuation state")
     func earlySubmissionConnectedState() throws {
         try MLXMetalTestLock.withLock {

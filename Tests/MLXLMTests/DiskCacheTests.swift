@@ -1190,3 +1190,20 @@ import Testing
         #expect(DiskCache.nonFiniteTensorNames(in: ["ids": MLXArray([Int32(1), 2])]).isEmpty)
     }
 }
+
+@Test func boundedPrefixReaderUsesExactBytesOrFallsBack() throws {
+    try MLXMetalTestLock.withLock {
+        let file = FileManager.default.temporaryDirectory.appendingPathComponent("\(UUID()).safetensors")
+        defer { try? FileManager.default.removeItem(at: file) }
+        let source = try saveToData(arrays: ["kv": MLXArray([12, 34, 56])], metadata: ["layout": "v2"])
+        try source.write(to: file)
+        #expect(try DiskCache.boundedPrefixBytes(url: file, maxBytes: source.count - 1) == nil)
+        let data = try #require(try DiskCache.boundedPrefixBytes(url: file, maxBytes: source.count))
+        #expect(data == source)
+        let (arrays, metadata) = try loadArraysAndMetadata(data: data)
+        #expect(arrays["kv"]?.asArray(Int32.self) == [12, 34, 56])
+        #expect(metadata["layout"] == "v2")
+        try source.dropLast().write(to: file)
+        #expect(throws: DiskCacheIntegrityError.self) { try DiskCache.boundedPrefixBytes(url: file) }
+    }
+}

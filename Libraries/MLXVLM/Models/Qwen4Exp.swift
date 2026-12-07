@@ -1236,6 +1236,8 @@ private final class Qwen4ExpPLE: Module {
 /// exists for A/B and emergency fallback only — the cached and recomputed
 /// paths are bit-identical by construction (see `processBlocks`).
 enum Qwen4ExpQSARuntime {
+    static let shortKeyOnly = RuntimeEnvironment.value("VMLX_QSA_SHORT_KEY_ONLY") == "1"
+
     nonisolated(unsafe) static var poolCache: Bool = {
         ProcessInfo.processInfo.environment["VMLX_QSA_POOL_CACHE"] != "0"
     }()
@@ -1244,6 +1246,21 @@ enum Qwen4ExpQSARuntime {
     // existing RotaryEmbedding default; explicit media positions are unchanged.
     static let textPositionFastPath =
         RuntimeEnvironment.value("VMLX_QWEN4_EXP_TEXT_ROPE_FAST_PATH") != "0"
+
+    static func keyProjection(_ projection: Linear, rows: Range<Int>) -> Linear? {
+        guard projection.bias == nil else { return nil }
+        if type(of: projection) == Linear.self {
+            return Linear(weight: projection.weight[rows], bias: nil)
+        }
+        guard type(of: projection) == QuantizedLinear.self,
+            let quantized = projection as? QuantizedLinear, quantized.mode == .affine,
+            quantized.globalScale == nil
+        else { return nil }
+        return QuantizedLinear(
+            weight: quantized.weight[rows], scales: quantized.scales[rows],
+            biases: quantized.biases?[rows], groupSize: quantized.groupSize,
+            bits: quantized.bits, mode: quantized.mode)
+    }
 }
 
 private final class Qwen4ExpQSAIndexer: Module {
@@ -1283,9 +1300,20 @@ private final class Qwen4ExpQSAIndexer: Module {
         let B = x.dim(0), S = x.dim(1)
         precondition(B == 1, "qwen4_exp QSA currently supports batch size 1")
         let past = cache?.offset ?? 0
+        let keyStart = extras.indexerNHeads * extras.indexerHeadDim
+        if Qwen4ExpQSARuntime.shortKeyOnly, past + S <= extras.indexerBudget,
+            !FlashVerificationScope.usesRowExactVerification(inputShape: x.shape),
+            let cache, let keyProjection = Qwen4ExpQSARuntime.keyProjection(
+                projection, rows: keyStart ..< (keyStart + extras.indexerHeadDim))
+        {
+            // Persist the raw key lane even though every row is visible here.
+            // Later calls above the budget still need this prefix history.
+            let rawKeys = Qwen4ExpVerifyTile.padded(x) { keyProjection($0) }
+            _ = cache.updateIndexerKeys(rawKeys)
+            return nil
+        }
         let qk = Qwen4ExpVerifyTile.padded(x) { qwen4ExpProjection(projection, $0) }
-        let split = MLX.split(
-            qk, indices: [extras.indexerNHeads * extras.indexerHeadDim], axis: -1)
+        let split = MLX.split(qk, indices: [keyStart], axis: -1)
         let rawKeys = split[1]
         let allKeys = cache?.updateIndexerKeys(rawKeys) ?? rawKeys
         let total = allKeys.dim(1)

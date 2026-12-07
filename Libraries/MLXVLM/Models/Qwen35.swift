@@ -3124,6 +3124,15 @@ enum Qwen35Language {
             let captureLayer = Qwen4ExpRowExactCapture.currentLayer
             Qwen4ExpRowExactCapture.part(captureLayer, "moe.router_input", x)
             Qwen4ExpRowExactCapture.part(captureLayer, "moe.router_weight", gate.weight)
+            // The verification path for row-equivalent checkpoints can use
+            // the compiled router directly. Keep its AR counterpart aligned.
+            if Self.singleTokenRouterTailEnabled, !decodeEquivalentVerifierRows,
+                !CompiledDecodeTrace.isActive, x.ndim == 3, x.dim(1) == 1,
+                type(of: gate) == Linear.self, gate.bias == nil, gate.weight.dtype == x.dtype,
+                let fused = Qwen35RouterTail.call(gate(x), topK: topK, normalize: normTopkProb)
+            {
+                return fused
+            }
             if let compiled = compiledRouter(x) { return compiled }
             var gates: MLXArray
             if x.ndim == 3, x.dim(0) == 1, (2...8).contains(x.dim(1)),
@@ -3150,6 +3159,9 @@ enum Qwen35Language {
             }
             return (inds, selected)
         }
+
+        private static let singleTokenRouterTailEnabled =
+            RuntimeEnvironment.value("VMLX_MOE_ROUTER_TAIL_S1") == "1"
 
         func callAsFunction(_ x: MLXArray) -> MLXArray {
             if requiresDecodeEquivalentRows(x),

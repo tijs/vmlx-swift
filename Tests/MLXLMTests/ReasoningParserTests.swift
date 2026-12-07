@@ -1141,3 +1141,38 @@ struct StartInReasoningTests {
         #expect(content.isEmpty)
     }
 }
+
+extension ReasoningParserTests {
+    @Test("ReasoningParser exact-prefix holdback streams ordinary prose immediately while catching split tags")
+    func reasoningParserExactPrefixHoldback() {
+        var parser = ReasoningParser(
+            startTag: "<think>",
+            endTag: "</think>",
+            startInReasoning: false,
+            preservesQwenToolCallPayloads: true,
+            stripsTemplateSeparators: true)
+
+        // Ordinary prose with no '<' or '\n' emits 100% immediately on the first feed.
+        let segs1 = parser.feed("Hello world")
+        #expect(segs1 == [.content("Hello world")])
+
+        // Split `<think>` across chunks is held without leaking `<th`.
+        let segs2 = parser.feed(" before <th")
+        #expect(segs2 == [.content(" before ")])
+
+        let segs3 = parser.feed("ink>inner thought\n</thi")
+        #expect(segs3 == [.reasoning("inner thought")])
+
+        let segs4 = parser.feed("nk>\nafter")
+        #expect(segs4 == [.content("after")])
+
+        // Split `<tool_call>` stays protected verbatim for downstream ToolCallProcessor.
+        let segs5 = parser.feed(" done <tool_")
+        #expect(segs5 == [.content(" done ")])
+
+        let segs6 = parser.feed("call>{\"name\":\"t\"}")
+        #expect(segs6.allSatisfy { if case .content = $0 { return true }; return false })
+        #expect(segs6.map { if case .content(let s) = $0 { return s }; return "" }.joined() == "<tool_call>{\"name\":\"t\"}")
+        #expect(parser.flush().isEmpty)
+    }
+}

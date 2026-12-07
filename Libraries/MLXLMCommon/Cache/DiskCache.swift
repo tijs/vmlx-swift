@@ -2020,23 +2020,25 @@ public final class DiskCache: @unchecked Sendable {
         }
 
         do {
-            // Fail closed on a short file BEFORE the lazy map: the reader's
-            // short-read error never reaches the caller, so a truncated row
-            // would otherwise restore as zeros at a valid offset.
-            switch Self.inspectSafetensors(url: url) {
-            case .complete:
-                break
-            case .shortOrMalformed:
-                throw DiskCacheIntegrityError.incompleteFile(url.lastPathComponent)
-            case .unreadable(let code):
-                return _unreadablePayloadMissLocked(
-                    hash: hash, url: url, tokenCount: tokens.count,
-                    reason: String(cString: strerror(code)))
-            }
             try loadFaultForTesting?(url)
-            Self.adviseReadAhead(url: url)
             let readStart = DispatchTime.now().uptimeNanoseconds
-            let (arrays, _) = try loadArraysAndMetadata(url: url)
+            let arrays: [String: MLXArray]
+            if ProcessInfo.processInfo.environment["VMLX_DISK_CACHE_FAST_READ"] == "1",
+                let bytes = try Self.boundedPrefixBytes(url: url)
+            {
+                arrays = try loadArrays(data: bytes)
+            } else {
+                // Large records and the default path keep the release reader. Never
+                // hand a short file to the lazy loader: it can restore as zeros.
+                switch Self.inspectSafetensors(url: url) {
+                case .complete: break
+                case .shortOrMalformed:
+                    throw DiskCacheIntegrityError.incompleteFile(url.lastPathComponent)
+                case .unreadable(let code): throw BulkReadError.io(code)
+                }
+                Self.adviseReadAhead(url: url)
+                arrays = try loadArraysAndMetadata(url: url).0
+            }
             // Materialize the payload HERE, on the CPU stream the loader put
             // every tensor on, before anything on the GPU can depend on it.
             // The loader returns lazy `Load` nodes (one `pread` each). Left
@@ -2136,6 +2138,42 @@ public final class DiskCache: @unchecked Sendable {
     /// instead of deleting caches on a transient EACCES.
     static let loaderCouldNotOpenMarker = "Failed to open"
 
+    private enum BulkReadError: Error { case io(Int32) }
+
+    /// Adapt the contiguous-read idea from #830 without a second tensor decoder.
+    /// A small native/legacy record gets one CPU buffer; anything larger stays
+    /// on the per-tensor reader rather than allocating a record-sized scratch.
+    static func boundedPrefixBytes(url: URL, maxBytes: Int = 16 << 20) throws -> Data? {
+        let fd = open(url.path, O_RDONLY | O_NONBLOCK | O_CLOEXEC | O_NOFOLLOW)
+        guard fd >= 0 else { throw BulkReadError.io(errno) }
+        defer { close(fd) }
+        var st = stat()
+        guard fstat(fd, &st) == 0 else { throw BulkReadError.io(errno) }
+        guard st.st_mode & S_IFMT == S_IFREG else { throw BulkReadError.io(EINVAL) }
+        guard st.st_size <= maxBytes else { return nil }
+        let invalid = DiskCacheIntegrityError.incompleteFile(url.lastPathComponent)
+        guard st.st_size >= 8 else { throw invalid }
+        var bytes = Data(count: Int(st.st_size))
+        try bytes.withUnsafeMutableBytes { (raw: UnsafeMutableRawBufferPointer) in
+            var pos = 0
+            while pos < raw.count {
+                try Task.checkCancellation()
+                let n = read(fd, raw.baseAddress! + pos, raw.count - pos)
+                if n < 0 && errno == EINTR { continue }
+                guard n >= 0 else { throw BulkReadError.io(errno) }
+                guard n != 0 else { throw invalid }
+                pos += n
+            }
+        }
+        let len = bytes.withUnsafeBytes { $0.loadUnaligned(as: UInt64.self).littleEndian }
+        guard len > 0, len <= UInt64(bytes.count - 8),
+            let header = try? JSONSerialization.jsonObject(with: bytes[8 ..< 8 + Int(len)]) as? [String: Any],
+            let end = declaredPayloadEnd(headerLength: Int(len), tensors: header), end <= bytes.count
+        else { throw invalid }
+        try Task.checkCancellation()
+        return bytes
+    }
+
     /// Whether a failed fetch has shown the payload itself to be unusable.
     /// The two integrity errors are this cache's own findings. Anything else
     /// came from the loader: it counts only when the loader got as far as
@@ -2143,6 +2181,7 @@ public final class DiskCache: @unchecked Sendable {
     /// still be opened and inspected now.
     private static func isPositiveCorruption(_ error: Error, url: URL) -> Bool {
         switch error {
+        case is BulkReadError, is CancellationError: return false
         case DiskCacheIntegrityError.incompleteFile, DiskCacheIntegrityError.nonFinitePayload:
             return true
         default:

@@ -952,6 +952,7 @@ let package = Package(
                 "BatchEngineGrowingChatCacheSourceTests.swift",
                 "ProcessorPatchSizeShapeTests.swift",
                 "CacheCoordinatorTopologyFocusedTests.swift",
+                "FastGPUSamplerFocusedTests.swift",
                 "NativeDiskDurabilityTests.swift",
                 "NativeForwardedStopTailTests.swift",
                 "DiskStoreOffsetConsistencyFocusedTests.swift",

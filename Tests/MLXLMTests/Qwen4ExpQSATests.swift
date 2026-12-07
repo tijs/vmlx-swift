@@ -2,6 +2,7 @@
 
 import Foundation
 import MLX
+import MLXNN
 import Testing
 
 @testable import MLXVLM
@@ -10,6 +11,28 @@ import Testing
 /// of the reference recurrence rather than a specific score value.
 @Suite("qwen4_exp QSA block selection", .serialized)
 struct Qwen4ExpQSATests {
+
+    @Test("QSA key-only projection preserves retained index rows")
+    func shortKeyProjectionParity() throws {
+        try MLXMetalTestLock.withLock {
+            MLXRandom.seed(71)
+            let weight = MLXRandom.normal([640, 64]).asType(.bfloat16)
+            let dense = Linear(weight: weight, bias: nil)
+            let affine = QuantizedLinear(dense, groupSize: 64, bits: 4)
+            let rows = 512 ..< 640
+            for projection in [dense, affine] {
+                let keys = try #require(Qwen4ExpQSARuntime.keyProjection(projection, rows: rows))
+                for count in [1, 16, 33] {
+                    let input = MLXRandom.normal([1, count, 64]).asType(.bfloat16)
+                    let expected = projection(input)[0..., 0..., rows]
+                    let actual = keys(input)
+                    #expect(actual.dtype == expected.dtype)
+                    #expect(actual.shape == expected.shape)
+                    #expect(actual.asArray(Float.self) == expected.asArray(Float.self))
+                }
+            }
+        }
+    }
 
     @Test("single-query fused mask exactly matches generic selection at short and long contexts")
     func decodeMaskParity() throws {

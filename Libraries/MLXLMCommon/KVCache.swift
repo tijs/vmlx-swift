@@ -582,6 +582,14 @@ public func createSSMMask(h: MLXArray, cache: MambaCache?) -> MLXArray? {
 /// Standard KV cache implementation based on Python's KVCache
 /// See https://github.com/ml-explore/mlx-examples/blob/main/llms/mlx_lm/models/base.py#L11
 public class KVCacheSimple: BaseKVCache, CustomDebugStringConvertible {
+    // Keep extra resident capacity bounded while qualifying this policy with
+    // applications that admit requests based on their logical KV footprint.
+    static let boundedGrowthEnabled = RuntimeEnvironment.value("VMLX_BOUNDED_KV_GROWTH") == "1"
+
+    static func growthTarget(currentCapacity: Int, step: Int) -> Int {
+        currentCapacity + min(currentCapacity, 4 * step)
+    }
+
     internal var keys: MLXArray?
     internal var values: MLXArray?
     public var step = 256
@@ -630,6 +638,11 @@ public class KVCacheSimple: BaseKVCache, CustomDebugStringConvertible {
             if let until = reservedRowsUntil {
                 needed = Swift.max(needed, until - previous)
                 reservedRowsUntil = nil
+            } else if Self.boundedGrowthEnabled, let currentKeys = self.keys,
+                type(of: self) == KVCacheSimple.self || type(of: self) == QSAKVCache.self
+            {
+                let target = Self.growthTarget(currentCapacity: currentKeys.dim(2), step: step)
+                needed = Swift.max(needed, target - previous)
             }
             let nSteps = (step + needed - 1) / step
             let kShape = [B, kvHeads, nSteps * step, kHeadDim]
@@ -638,7 +651,12 @@ public class KVCacheSimple: BaseKVCache, CustomDebugStringConvertible {
             let newV = MLXArray.zeros(vShape, dtype: values.dtype)
 
             if var currentKeys = self.keys, var currentValues = self.values {
-                if previous % step != 0 {
+                // In the bounded policy, `needed` is relative to the live
+                // offset, not the backing capacity. A chunk can cross the
+                // capacity from a step-aligned offset after reserve or trim.
+                let boundedResident = Self.boundedGrowthEnabled
+                    && (type(of: self) == KVCacheSimple.self || type(of: self) == QSAKVCache.self)
+                if previous % step != 0 || (boundedResident && previous < currentKeys.dim(2)) {
                     currentKeys = currentKeys[.ellipsis, ..<previous, 0...]
                     currentValues = currentValues[.ellipsis, ..<previous, 0...]
                 }
@@ -888,7 +906,16 @@ public class QSAKVCache: KVCacheSimple {
             && indexerKeyStorage?.dtype == rawKeys.dtype
         if !sameLayout || end > indexerStorageCapacity {
             let quantum = max(1, step)
-            let capacity = ((end + quantum - 1) / quantum) * quantum
+            var target = end
+            if Self.boundedGrowthEnabled, type(of: self) == QSAKVCache.self {
+                if let reservedRowsUntil {
+                    target = max(target, reservedRowsUntil)
+                } else if sameLayout {
+                    target = max(target, Self.growthTarget(
+                        currentCapacity: indexerStorageCapacity, step: quantum))
+                }
+            }
+            let capacity = ((target + quantum - 1) / quantum) * quantum
             var storage = MLXArray.zeros(
                 [rawKeys.dim(0), capacity, rawKeys.dim(2)], dtype: rawKeys.dtype)
             if previous > 0, let old = indexerKeyStorage {
@@ -1168,12 +1195,21 @@ public class RotatingKVCache: BaseKVCache, CustomDebugStringConvertible {
     /// chunk. Opt-in (DeepSeek-V4.1); a no-op unless the buffers are in temporal
     /// order and longer than the window.
     public func compactToWindow() {
-        guard keep == 0, let keys, let values else { return }
+        guard keep >= 0, keep < maxCacheSize, let keys, let values else { return }
         let rows = keys.dim(2)
         guard rows > maxCacheSize, idx == rows, values.dim(2) == rows else { return }
-        let tail = MLXArray(Int32(rows - maxCacheSize) ..< Int32(rows))
-        self.keys = take(keys, tail, axis: 2)
-        self.values = take(values, tail, axis: 2)
+        if keep == 0 {
+            let tail = MLXArray(Int32(rows - maxCacheSize) ..< Int32(rows))
+            self.keys = take(keys, tail, axis: 2)
+            self.values = take(values, tail, axis: 2)
+        } else {
+            let tailCount = maxCacheSize - keep
+            let indices = MLXArray(
+                Array(Int32(0) ..< Int32(keep))
+                    + Array(Int32(rows - tailCount) ..< Int32(rows)))
+            self.keys = take(keys, indices, axis: 2)
+            self.values = take(values, indices, axis: 2)
+        }
         idx = maxCacheSize
     }
 
@@ -1270,7 +1306,8 @@ public class RotatingKVCache: BaseKVCache, CustomDebugStringConvertible {
 
     @discardableResult
     public override func trim(_ n: Int) -> Int {
-        let trimmed = min(offset, n)
+        guard isTrimmable, n > 0 else { return 0 }
+        let trimmed = Swift.min(n, Swift.min(offset, idx))
         offset -= trimmed
         idx -= trimmed
         return trimmed

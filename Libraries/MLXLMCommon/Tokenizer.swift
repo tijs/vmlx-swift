@@ -501,6 +501,8 @@ public protocol StreamingDetokenizer: IteratorProtocol<String> {
 public struct NaiveStreamingDetokenizer: StreamingDetokenizer {
     let tokenizer: any Tokenizer
     static let trailingHoldbackCharacters = 24
+    // ByteLevel maintains pending UTF-8 bytes separately. Keep the final open grapheme.
+    static let incrementalHoldbackCharacters = 1
 
     var segmentTokens = [Int]()
     var segment = ""
@@ -657,8 +659,8 @@ private struct IncrementalByteLevelState {
         let visible = holdBackTail ? tail : tail + String(decoding: pendingBytes, as: UTF8.self)
         let boundary: String.Index
         if holdBackTail {
-            guard visible.count > NaiveStreamingDetokenizer.trailingHoldbackCharacters else { return nil }
-            boundary = visible.index(visible.endIndex, offsetBy: -NaiveStreamingDetokenizer.trailingHoldbackCharacters)
+            guard visible.count > NaiveStreamingDetokenizer.incrementalHoldbackCharacters else { return nil }
+            boundary = visible.index(visible.endIndex, offsetBy: -NaiveStreamingDetokenizer.incrementalHoldbackCharacters)
         } else {
             boundary = visible.endIndex
         }
