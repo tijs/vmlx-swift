@@ -8,6 +8,11 @@ import Foundation
 public enum SSDTableMetadata {
     public static let ngramTensorMarker = ".ple.ngram_embedding."
 
+    public static let rawNgramTensorMarker = ".ple.ple_embedding.ngram_embedding."
+    public static func isSSDResidentTensor(_ name: String) -> Bool {
+        name.contains(ngramTensorMarker) || name.contains(rawNgramTensorMarker)
+    }
+
     /// An invalid descriptor or overlapping span makes the discount unknown. Callers must then
     /// retain those bytes in the resident estimate. Packed formats are measured by their actual
     /// spans; neither quantization names nor nominal bits per parameter determine this count.
@@ -25,7 +30,7 @@ public enum SSDTableMetadata {
             let start = UInt64(offsets[0])
             let end = UInt64(offsets[1])
             guard payloadLength.map({ end <= $0 }) ?? true else { return nil }
-            spans.append((start, end, name.contains(ngramTensorMarker)))
+            spans.append((start, end, isSSDResidentTensor(name)))
         }
         var end: UInt64 = 0
         var total: UInt64 = 0

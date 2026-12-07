@@ -373,10 +373,26 @@ public enum Glm5EffortPolicy: ReasoningEffortPolicy {
 
 // MARK: - Resolution
 
+/// Qwen4 MoE (`qwen4_moe` / `qwen4_moe_text`, e.g. Qwen4-35B-A3B). Its chat template reads
+/// `reasoning_effort` in `('off', 'low', 'high', 'xhigh')` with default `'high'` and raises a
+/// template exception if `enable_thinking` contradicts `reasoning_effort`.
+public enum Qwen4MoeEffortPolicy: ReasoningEffortPolicy {
+    public static func applies(to modelType: String?) -> Bool {
+        guard let t = modelType?.lowercased() else { return false }
+        return t == "qwen4_moe" || t == "qwen4_moe_text"
+    }
+    public static let templateKey = "reasoning_effort"
+    public static let efforts = ["low", "high", "xhigh"]
+    public static let defaultEffort = "high"
+    public static let supportsDisabling = true
+    public static let offEffort: String? = "off"
+}
+
 public enum ReasoningCapabilityRegistry {
     /// Families with a declaration of their own. Order is irrelevant: `applies(to:)` is disjoint.
     public static let policies: [any ReasoningEffortPolicy.Type] = [
         GptOssReasoningPolicy.self,
+        Qwen4MoeEffortPolicy.self,
         MuseGlimmerReasoningPolicy.self,
         BailingReasoningPolicy.self,
         DeepseekV4EffortPolicy.self,
@@ -605,6 +621,13 @@ extension ReasoningCapability {
     public func applying(level: Int, to context: [String: any Sendable] = [:]) -> [String: any Sendable]? {
         guard levels.contains(level) else { return nil }
         var out = context
+        // The released Qwen4 template rejects even an inherited boolean that
+        // contradicts the effort. Other families keep the existing contract.
+        if offEffort == "off", templateKey == "reasoning_effort", efforts == Qwen4MoeEffortPolicy.efforts {
+            out["reasoning_effort"] = level == 0 ? "off" : effort(for: level)
+            out.removeValue(forKey: "enable_thinking")
+            return out
+        }
         if level == 0 {
             if let offEffort, let templateKey { out[templateKey] = offEffort }
             else { out["enable_thinking"] = false }
