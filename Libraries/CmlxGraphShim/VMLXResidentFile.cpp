@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <cerrno>
 #include <cstring>
+#include <cstdlib>
 #include <limits>
 #include <memory>
 #include <stdexcept>
@@ -44,35 +45,60 @@ extern "C" int vmlx_resident_file_array(
     auto buffer = allocator::malloc(length);
     array tensor(std::move(buffer), shape, dtype);
     auto destination = tensor.data<char>();
+    constexpr size_t maxRead = 8 * 1024 * 1024;
     auto read = [&](char *out, size_t count, uint64_t position) {
       while (count) {
-        const auto n = pread(fd, out, std::min(count, size_t(8 * 1024 * 1024)), off_t(position));
+        const auto n = pread(fd, out, std::min(count, maxRead), off_t(position));
         if (n < 0 && errno == EINTR) continue;
         if (n <= 0) throw std::runtime_error("[resident_file] short or failed read");
         out += n; position += n; count -= size_t(n);
       }
     };
-    // Only the unaligned head/tail need a page-sized temporary. The aligned
-    // middle is read straight into MLX storage, without Foundation/Data copies.
+    // With uncached Darwin I/O, both the file offset and the destination
+    // must be page-aligned to keep bulk reads out of the filesystem cache.
+    // Copying a partial first page can misalign the destination for the rest
+    // of the tensor. Use bounded aligned scratch whenever that happens.
     const size_t page = size_t(getpagesize());
-    std::vector<char> edge(page);
+    const size_t scratchSize = std::clamp(length / page * page, page, maxRead);
+    std::unique_ptr<void, decltype(&std::free)> scratch(nullptr, &std::free);
+    auto alignedScratch = [&]() -> char * {
+      if (!scratch) {
+        void *storage = nullptr;
+        if (posix_memalign(&storage, page, scratchSize) != 0)
+          throw std::bad_alloc();
+        scratch.reset(storage);
+      }
+      return static_cast<char *>(scratch.get());
+    };
     uint64_t position = offset;
     size_t remaining = length;
-    if (remaining && position % page) {
+    if (position % page) {
       const auto start = position - position % page;
       const auto available = std::min(uint64_t(page), uint64_t(before.st_size) - start);
-      read(edge.data(), size_t(available), start);
+      auto edge = alignedScratch();
+      read(edge, size_t(available), start);
       const auto n = std::min(remaining, size_t(available - position % page));
-      std::memcpy(destination, edge.data() + position % page, n);
+      std::memcpy(destination, edge + position % page, n);
       destination += n; position += n; remaining -= n;
     }
     const auto middle = remaining - remaining % page;
-    read(destination, middle, position);
+    if (reinterpret_cast<uintptr_t>(destination) % page == 0) {
+      read(destination, middle, position);
+    } else if (middle) {
+      auto staging = alignedScratch();
+      for (size_t copied = 0; copied < middle;) {
+        const auto count = std::min(middle - copied, scratchSize);
+        read(staging, count, position + copied);
+        std::memcpy(destination + copied, staging, count);
+        copied += count;
+      }
+    }
     destination += middle; position += middle; remaining -= middle;
     if (remaining) {
       const auto available = std::min(uint64_t(page), uint64_t(before.st_size) - position);
-      read(edge.data(), size_t(available), position);
-      std::memcpy(destination, edge.data(), remaining);
+      auto edge = alignedScratch();
+      read(edge, size_t(available), position);
+      std::memcpy(destination, edge, remaining);
     }
     struct stat after{};
     if (fstat(fd, &after) || before.st_dev != after.st_dev ||
