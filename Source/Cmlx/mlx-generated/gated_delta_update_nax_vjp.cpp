@@ -130,13 +130,11 @@ using Int = integral_constant<int, val>;
 // Binary Operators on Integral constants
 ///////////////////////////////////////////////////////////////////////////////
 
-#define integral_const_binop(__op__, __operator__)          \
-  template <typename T, T tv, typename U, U uv>             \
-  METAL_FUNC constexpr auto __operator__(                   \
-      integral_constant<T, tv>, integral_constant<U, uv>) { \
-    constexpr auto res = tv __op__ uv;                      \
-    using res_t = metal::remove_addrspace_t<decltype(res)>; \
-    return integral_constant<res_t, res>{};                 \
+#define integral_const_binop(__op__, __operator__)                            \
+  template <typename T, T tv, typename U, U uv>                               \
+  METAL_FUNC constexpr auto __operator__(                                     \
+      integral_constant<T, tv>, integral_constant<U, uv>) {                   \
+    return integral_constant<const decltype(tv __op__ uv), (tv __op__ uv)>{}; \
   }
 
 integral_const_binop(+, operator+);
@@ -2732,7 +2730,7 @@ template <typename InT, int Dk, int Dv, int Hk, int Hv, int C>
     device float* dh [[buffer(14)]],
     // Cached, chunk-local forward intermediates produced by the forward-save
     // pass (see gated_delta_fused_nax): avoids redoing the K@K^T contraction,
-    // the 15-step Neumann inversion, and the W/U/S contraction for delta.
+    // the chunk inversion, and the W/U/S contraction for delta.
     const device float* chunk_mats [[buffer(15)]],
     const device float* chunk_delta [[buffer(16)]], // [B, Hv, n_chunks, C, Dv]
     uint3 thread_position_in_grid [[thread_position_in_grid]],
@@ -3259,7 +3257,7 @@ template <typename InT, int Dk, int Dv, int Hk, int Hv, int C>
     device float* dh [[buffer(14)]],
     // Cached, chunk-local forward intermediates produced by the forward-save
     // pass (see gated_delta_fused_nax): avoids redoing the K@K^T contraction,
-    // the 15-step Neumann inversion, and the W/U/S contraction for delta.
+    // the chunk inversion, and the W/U/S contraction for delta.
     const device float* chunk_mats [[buffer(15)]],
     const device float* chunk_delta [[buffer(16)]], // [B, Hv, n_chunks, C, Dv]
     uint3 thread_position_in_grid [[thread_position_in_grid]],

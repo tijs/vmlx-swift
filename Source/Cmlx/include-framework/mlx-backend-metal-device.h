@@ -8,12 +8,13 @@
 #include <mutex>
 #include <shared_mutex>
 #include <unordered_map>
-#include <unordered_set>
 
 #include <Cmlx/mlx-array.h>
 #include <Cmlx/mlx-backend-common-custom_kernel.h>
+#include <Cmlx/mlx-backend-metal-metal.h>
 #include <Cmlx/mlx-backend-metal-resident.h>
 #include <Cmlx/mlx-device.h>
+#include <Cmlx/mlx-small_unordered_set.h>
 
 namespace mlx::core::metal {
 
@@ -143,13 +144,13 @@ class MLX_API CommandEncoder {
   bool needs_barrier_{false};
   bool concurrent_{false};
   std::vector<array> temporaries_;
-  std::unordered_set<MTL::Resource*> prev_inputs_;
-  std::unordered_set<MTL::Resource*> prev_outputs_;
-  std::unordered_set<MTL::Resource*> next_inputs_;
-  std::unordered_set<MTL::Resource*> next_outputs_;
-  std::unordered_set<MTL::Resource*> concurrent_outputs_;
-  std::unordered_set<const void*> all_inputs_;
-  std::unordered_set<const void*> all_outputs_;
+  SmallUnorderedSet<MTL::Resource*> prev_inputs_;
+  SmallUnorderedSet<MTL::Resource*> prev_outputs_;
+  SmallUnorderedSet<MTL::Resource*> next_inputs_;
+  SmallUnorderedSet<MTL::Resource*> next_outputs_;
+  SmallUnorderedSet<MTL::Resource*> concurrent_outputs_;
+  SmallUnorderedSet<const void*> all_inputs_;
+  SmallUnorderedSet<const void*> all_outputs_;
   // Untracked allocator buffers must survive unretained command buffers.
   // Move these owning references into commit's completion handler, including
   // signal/wait and finalize paths that do not pass through primitive eval.
@@ -277,8 +278,6 @@ MLX_API CommandEncoder& get_command_encoder(Stream s);
 std::unordered_map<int, CommandEncoder>& get_command_encoders();
 std::unordered_map<int, CommandEncoder>& get_global_command_encoders();
 NS::SharedPtr<NS::AutoreleasePool> new_scoped_memory_pool();
-
-bool is_nax_available();
 
 // Number of GPU cores, or 0 when it is not known.
 int gpu_core_count();

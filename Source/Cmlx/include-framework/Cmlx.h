@@ -6,6 +6,7 @@
 #include <Cmlx/mlx-api.h>
 #include <Cmlx/mlx-array.h>
 #include <Cmlx/mlx-backend-cuda-cuda.h>
+#include <Cmlx/mlx-backend-gpu-device_info.h>
 #include <Cmlx/mlx-backend-metal-metal.h>
 #include <Cmlx/mlx-compile.h>
 #include <Cmlx/mlx-config.h>
@@ -31,6 +32,7 @@
 #include <Cmlx/mlx-dtype.h>
 #include <Cmlx/mlx-event.h>
 #include <Cmlx/mlx-small_vector.h>
+#include <Cmlx/mlx-small_unordered_set.h>
 #include <Cmlx/mlx-types-complex.h>
 #include <Cmlx/mlx-types-half_types.h>
 #include <Cmlx/mlx-types-bf16.h>

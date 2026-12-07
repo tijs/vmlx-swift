@@ -3,12 +3,11 @@
 
 #pragma once
 
-#include <unordered_set>
-
 #include <Cmlx/mlx-api.h>
 #include <Cmlx/mlx-array.h>
 #include <Cmlx/mlx-device.h>
 #include <Cmlx/mlx-io-load.h>
+#include <Cmlx/mlx-small_unordered_set.h>
 #include <Cmlx/mlx-stream.h>
 
 #define DEFINE_VMAP()                                                 \
@@ -153,7 +152,9 @@ class MLX_API UnaryPrimitive : public Primitive {
   UnaryPrimitive& operator=(UnaryPrimitive&& other) = delete;
 };
 
-enum class QuantizationMode { Affine, Mxfp4, Mxfp8, Nvfp4 };
+// Fp8 is block scaled fp8 e4m3: one floating point scale per
+// [group_size, group_size] tile of the matrix.
+enum class QuantizationMode { Affine, Mxfp4, Mxfp8, Nvfp4, Fp8 };
 
 std::string quantization_mode_to_string(QuantizationMode mode);
 QuantizationMode string_to_quantization_mode(
@@ -554,6 +555,16 @@ class GatherMM : public UnaryPrimitive {
   bool right_sorted_;
 };
 
+class GroupedMM : public UnaryPrimitive {
+ public:
+  explicit GroupedMM(Stream stream) : UnaryPrimitive(stream) {}
+
+  void eval_cpu(const std::vector<array>& inputs, array& out) override;
+  void eval_gpu(const std::vector<array>& inputs, array& out) override;
+
+  DEFINE_NAME(GroupedMM)
+};
+
 class SegmentedMM : public UnaryPrimitive {
  public:
   explicit SegmentedMM(Stream stream) : UnaryPrimitive(stream) {}
@@ -643,7 +654,7 @@ class MLX_API Compiled : public Primitive {
       std::vector<array> inputs,
       std::vector<array> outputs,
       std::vector<array> tape,
-      std::unordered_set<uintptr_t> constant_ids);
+      SmallUnorderedSet<uintptr_t> constant_ids);
 
   void eval_cpu(const std::vector<array>& inputs, std::vector<array>& outputs)
       override;
@@ -664,7 +675,7 @@ class MLX_API Compiled : public Primitive {
   const std::vector<array> inputs_;
   const std::vector<array> outputs_;
   const std::vector<array> tape_;
-  const std::unordered_set<uintptr_t> constant_ids_;
+  const SmallUnorderedSet<uintptr_t> constant_ids_;
   const std::function<bool(size_t)> is_constant_;
 
   mutable std::string name_;
@@ -848,9 +859,11 @@ class CustomTransforms : public Primitive {
           const std::vector<int>&)> jvp,
       std::function<std::pair<std::vector<array>, std::vector<int>>(
           const std::vector<array>&,
-          const std::vector<int>&)> vmap)
+          const std::vector<int>&)> vmap,
+      bool synchronize_vjps = false)
       : Primitive(stream),
         num_outputs_(num_outputs),
+        synchronize_vjps_(synchronize_vjps),
         vjp_fun_(std::move(vjp)),
         jvp_fun_(std::move(jvp)),
         vmap_fun_(std::move(vmap)) {}
@@ -868,6 +881,7 @@ class CustomTransforms : public Primitive {
   void eval(const std::vector<array>& inputs, std::vector<array>& outputs);
 
   int num_outputs_;
+  bool synchronize_vjps_;
 
   std::function<std::vector<array>(
       const std::vector<array>&,
@@ -2059,6 +2073,20 @@ class Sign : public UnaryPrimitive {
   DEFINE_INPUT_OUTPUT_SHAPE()
 };
 
+class SignBit : public UnaryPrimitive {
+ public:
+  explicit SignBit(Stream stream) : UnaryPrimitive(stream) {}
+
+  void eval_cpu(const std::vector<array>& inputs, array& out) override;
+  void eval_gpu(const std::vector<array>& inputs, array& out) override;
+
+  DEFINE_VMAP()
+  DEFINE_GRADS()
+  DEFINE_NAME(SignBit)
+  DEFINE_DEFAULT_IS_EQUIVALENT()
+  DEFINE_INPUT_OUTPUT_SHAPE()
+};
+
 class Sin : public UnaryPrimitive {
  public:
   explicit Sin(Stream stream) : UnaryPrimitive(stream) {}
@@ -2441,7 +2469,7 @@ class Unflatten : public UnaryPrimitive {
   std::vector<Shape> output_shapes(const std::vector<array>& inputs) override;
   bool is_equivalent(const Primitive& other) const override;
 
-  static Shape output_shape(const array& input, int axis, const Shape& shape);
+  static Shape output_shape(const array& input, int axis, Shape shape);
   auto state() const {
     return std::make_pair(axis_, shape_);
   }
@@ -2624,6 +2652,12 @@ class LUF : public Primitive {
       override;
   void eval_gpu(const std::vector<array>& inputs, std::vector<array>& outputs)
       override;
+
+  std::vector<array> vjp(
+      const std::vector<array>& primals,
+      const std::vector<array>& cotangents,
+      const std::vector<int>& argnums,
+      const std::vector<array>& outputs) override;
 
   DEFINE_NAME(LUF)
 };

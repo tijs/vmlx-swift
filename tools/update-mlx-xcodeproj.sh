@@ -39,6 +39,7 @@ for x in \
     api.h \
     array.h \
     backend/cuda/cuda.h \
+    backend/gpu/device_info.h \
     backend/metal/metal.h \
     compile.h \
     config.h \
@@ -64,6 +65,7 @@ for x in \
     dtype.h \
     event.h \
     small_vector.h \
+    small_unordered_set.h \
     types/complex.h \
     types/half_types.h \
     types/bf16.h \

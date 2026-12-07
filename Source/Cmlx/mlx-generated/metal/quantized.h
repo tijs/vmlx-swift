@@ -847,7 +847,7 @@ METAL_FUNC void qmv_quad_impl(
   }
 }
 
-template <typename T, int group_size, int bits, typename S = T, typename O = T, bool partial_rows = false>
+template <typename T, int group_size, int bits, bool partial_rows = false, typename S = T, typename O = T>
 METAL_FUNC void qmv_fast_impl(
     const device uint32_t* w,
     const device S* scales,
@@ -901,14 +901,12 @@ METAL_FUNC void qmv_fast_impl(
   y += tid.x * out_vec_size + out_row;
 
   const int aligned_end = (in_vec_size / block_size) * block_size;
+
   for (int k = 0; k < aligned_end; k += block_size) {
     U sum;
     if constexpr (
         bits == 6 && metal::is_same_v<T, bfloat16_t> &&
         metal::is_same_v<S, float16_t>) {
-      // Match the promoted-F32 q6 path without materializing F32 arrays.
-      // Adding BF16 operands before widening rounds the affine bias sum,
-      // even though qdot and the final reduction already accumulate in F32.
       sum = 0;
       for (int i = 0; i < values_per_thread; i += 4) {
         U x0 = x[i], x1 = x[i + 1], x2 = x[i + 2], x3 = x[i + 3];
@@ -921,12 +919,6 @@ METAL_FUNC void qmv_fast_impl(
     } else if constexpr (
         bits == 4 && metal::is_same_v<T, bfloat16_t> &&
         metal::is_same_v<S, float16_t>) {
-      // Same for mixed q4 (the 1-row AR step of every JANG bundle with q4
-      // layers and f16 metadata): `load_vector` summed four BF16 values in
-      // BF16 before widening, rounding the bias sum. Measured 2026-10-17:
-      // ~5x the promoted-F32 output error (mean |err| 0.146 vs 0.028 at
-      // RMS 25, K=2560), and multi-row verify could never reproduce the AR
-      // step. Widening first is bitwise the promoted-F32 arithmetic.
       sum = 0;
       for (int i = 0; i < values_per_thread; i += 4) {
         U x0 = x[i], x1 = x[i + 1], x2 = x[i + 2], x3 = x[i + 3];
@@ -941,7 +933,10 @@ METAL_FUNC void qmv_fast_impl(
     }
 
     for (int row = 0; row < results_per_simdgroup; row++) {
-      int src = partial_rows ? min(row, last_row) : row;
+      int src = row;
+      if constexpr (partial_rows) {
+        src = min(row, last_row);
+      }
       auto wl = (const device uint8_t*)(ws + src * in_vec_size_w);
       const device S* sl = scales + src * in_vec_size_g;
       const device S* bl = biases + src * in_vec_size_g;
@@ -989,101 +984,6 @@ METAL_FUNC void qmv_fast_impl(
     result[row] = simd_sum(result[row]);
     if (simd_lid == 0 && row <= last_row) {
       y[row] = static_cast<O>(result[row]);
-    }
-  }
-}
-
-// Multi-row qmv: identical weight-streaming structure to qmv_fast_impl,
-// but each thread dots its weight values against BM input rows held in
-// registers instead of one. The M-row launch of qmv_fast re-streams the
-// full weight matrix once per input row (tid.x is the row index), which
-// is why a speculative verify with M = depth+1 rows costs 1.3-3.7x a
-// single decode row; here the weights cross DRAM once per BM rows.
-// Rows beyond x_rows (M not a multiple of BM) compute on zeros and are
-// masked at load and store.
-template <typename T, int group_size, int bits, int BM>
-METAL_FUNC void qmv_fast_mr_impl(
-    const device uint32_t* w,
-    const device T* scales,
-    const device T* biases,
-    const device T* x,
-    device T* y,
-    const constant int& in_vec_size,
-    const constant int& out_vec_size,
-    const constant int& x_rows,
-    uint3 tid [[threadgroup_position_in_grid]],
-    uint simd_gid [[simdgroup_index_in_threadgroup]],
-    uint simd_lid [[thread_index_in_simdgroup]]) {
-  constexpr int packs_per_thread = (bits == 1 || bits == 2) ? 1 : 2;
-  constexpr int num_simdgroups = 2;
-  constexpr int results_per_simdgroup = 4;
-  constexpr int pack_factor = get_pack_factor<bits, 32>();
-  constexpr int bytes_per_pack = get_bytes_per_pack<bits, 32>();
-  constexpr int values_per_thread = pack_factor * packs_per_thread;
-  constexpr int block_size = values_per_thread * SIMD_SIZE;
-  constexpr int scale_step_per_thread = group_size / values_per_thread;
-
-  const device uint8_t* ws = (const device uint8_t*)w;
-
-  typedef float U;
-
-  thread U x_thread[BM][values_per_thread];
-  thread U sums[BM];
-  thread U result[BM][results_per_simdgroup] = {{0}};
-
-  // Adjust positions
-  const int in_vec_size_w = in_vec_size * bytes_per_pack / pack_factor;
-  const int in_vec_size_g = in_vec_size / group_size;
-  const int out_row = tid.y * (num_simdgroups * results_per_simdgroup) +
-      simd_gid * results_per_simdgroup;
-  const int row0 = tid.x * BM;
-
-  ws += out_row * in_vec_size_w + simd_lid * packs_per_thread * bytes_per_pack;
-  scales += out_row * in_vec_size_g + simd_lid / scale_step_per_thread;
-  biases += out_row * in_vec_size_g + simd_lid / scale_step_per_thread;
-  x += row0 * in_vec_size + simd_lid * values_per_thread;
-  y += row0 * out_vec_size + out_row;
-
-  for (int m = 0; m < BM; m++) {
-    sums[m] = 0;
-    for (int i = 0; i < values_per_thread; i++) {
-      x_thread[m][i] = 0;
-    }
-  }
-
-  for (int k = 0; k < in_vec_size; k += block_size) {
-    for (int m = 0; m < BM; m++) {
-      if (row0 + m < x_rows) {
-        sums[m] = load_vector<T, U, values_per_thread, bits>(
-            x + m * in_vec_size, x_thread[m]);
-      }
-    }
-
-    for (int row = 0; row < results_per_simdgroup; row++) {
-      auto wl = (const device uint8_t*)(ws + row * in_vec_size_w);
-      const device T* sl = scales + row * in_vec_size_g;
-      const device T* bl = biases + row * in_vec_size_g;
-
-      U s = sl[0];
-      U b = bl[0];
-      for (int m = 0; m < BM; m++) {
-        result[m][row] +=
-            qdot<U, values_per_thread, bits>(wl, x_thread[m], s, b, sums[m]);
-      }
-    }
-
-    ws += block_size * bytes_per_pack / pack_factor;
-    scales += block_size / group_size;
-    biases += block_size / group_size;
-    x += block_size;
-  }
-
-  for (int row = 0; row < results_per_simdgroup; row++) {
-    for (int m = 0; m < BM; m++) {
-      result[m][row] = simd_sum(result[m][row]);
-      if (simd_lid == 0 && row0 + m < x_rows) {
-        y[m * out_vec_size + row] = static_cast<T>(result[m][row]);
-      }
     }
   }
 }
@@ -1201,7 +1101,38 @@ METAL_FUNC void qmv_impl(
     x += tid.x * in_vec_size + simd_lid * values_per_thread;
     y += tid.x * out_vec_size + used_out_row;
 
+    constexpr int unroll = values_per_thread <= 8 ? 4 : 2;
+    constexpr int weight_step = block_size * bytes_per_pack / pack_factor;
+    constexpr int scale_step = block_size / group_size;
+    thread U xv[unroll][values_per_thread];
+    thread U xsum[unroll];
+
     int k = 0;
+    for (; k + unroll * block_size <= in_vec_size; k += unroll * block_size) {
+      for (int u = 0; u < unroll; u++) {
+        xsum[u] = load_vector<T, U, values_per_thread, bits>(
+            x + u * block_size, xv[u]);
+      }
+
+      for (int row = 0; row < results_per_simdgroup; row++) {
+        auto wl = (const device uint8_t*)(ws + row * in_vec_size_w);
+        const device T* sl = scales + row * in_vec_size_g;
+        const device T* bl = biases + row * in_vec_size_g;
+        for (int u = 0; u < unroll; u++) {
+          result[row] += qdot<U, values_per_thread, bits>(
+              wl + u * weight_step,
+              xv[u],
+              static_cast<U>(sl[u * scale_step]),
+              static_cast<U>(bl[u * scale_step]),
+              xsum[u]);
+        }
+      }
+
+      ws += unroll * weight_step;
+      scales += unroll * scale_step;
+      biases += unroll * scale_step;
+      x += unroll * block_size;
+    }
     for (; k < in_vec_size - block_size; k += block_size) {
       U sum = load_vector<T, U, values_per_thread, bits>(x, x_thread);
 
@@ -1216,9 +1147,9 @@ METAL_FUNC void qmv_impl(
             qdot<U, values_per_thread, bits>(wl, x_thread, s, b, sum);
       }
 
-      ws += block_size * bytes_per_pack / pack_factor;
-      scales += block_size / group_size;
-      biases += block_size / group_size;
+      ws += weight_step;
+      scales += scale_step;
+      biases += scale_step;
       x += block_size;
     }
     const int remaining = clamp(
@@ -1912,7 +1843,7 @@ template <
         b_strides,
         tid);
   }
-  qmv_fast_impl<T, group_size, bits, T, T, partial_rows>(
+  qmv_fast_impl<T, group_size, bits, partial_rows>(
       w,
       scales,
       biases,
@@ -1934,10 +1865,9 @@ template <
     typename T,
     int group_size,
     int bits,
-    bool has_global_scale,
     bool batched,
-    bool partial_rows,
-    int results_per_simdgroup>
+    bool has_global_scale = false,
+    int results_per_simdgroup = 4>
 [[kernel]] void affine_qmv_fast_bf16_f16(
     const device uint32_t* w [[buffer(0)]],
     const device float16_t* scales [[buffer(1)]],
@@ -1979,7 +1909,7 @@ template <
         b_strides,
         tid);
   }
-  qmv_fast_impl<T, group_size, bits, float16_t, T, partial_rows>(
+  qmv_fast_impl<T, group_size, bits, false, float16_t>(
       w,
       scales,
       biases,
@@ -1999,10 +1929,9 @@ template <
     typename T,
     int group_size,
     int bits,
-    bool has_global_scale,
     bool batched,
-    bool partial_rows,
-    int results_per_simdgroup>
+    bool has_global_scale = false,
+    int results_per_simdgroup = 4>
 [[kernel]] void affine_qmv_fast_bf16_f16_f32(
     const device uint32_t* w [[buffer(0)]],
     const device float16_t* scales [[buffer(1)]],
@@ -2044,7 +1973,7 @@ template <
         b_strides,
         tid);
   }
-  qmv_fast_impl<T, group_size, bits, float16_t, float, partial_rows>(
+  qmv_fast_impl<T, group_size, bits, false, float16_t, float>(
       w,
       scales,
       biases,
@@ -2220,26 +2149,27 @@ template <typename T, int group_size, int bits, int WK, int BN, int TM>
   static_assert(BN % 8 == 0, "BN should be divisible by 8");
   static_assert(TM == 1 || TM == 2, "qmv_mma takes at most 16 rows");
   static_assert(
-      (bits == 4 || bits == 8) &&
+      (bits >= 2 && bits <= 8 && bits != 7) &&
           (group_size == 32 || group_size == 64 || group_size == 128),
-      "qmv_mma reads 4 and 8 bits at group sizes 32, 64 and 128");
+      "qmv_mma reads 2 to 8 bits (not 7) at group sizes 32, 64 and 128");
 
   using Frag = mlx::steel::BaseMMAFrag<float, 8, 8>;
   using frag_t = typename Frag::frag_type;
   constexpr int BK = 128;
   constexpr short TN = BN / 8;
-  constexpr int pack_factor = 8 / bits;
-  constexpr short loads = bits / 4;
+  // The lane's 32 values take bits words
+  constexpr short words = bits;
+  constexpr uint mask = (1 << bits) - 1;
 
   const short2 coord = Frag::get_coord(simd_lid);
   const short fn = coord.x;
   const short fm = coord.y;
-  const int row_bytes = K / pack_factor;
+  const int row_bytes = K / 8 * bits;
   const int row_scales = K / group_size;
 
   const int y_col = tid.x * BN;
   auto wl = (const device uint8_t*)w +
-      (y_col + fm) * static_cast<int64_t>(row_bytes) + 16 * fn / pack_factor;
+      (y_col + fm) * static_cast<int64_t>(row_bytes) + 2 * fn * bits;
   const int64_t s_off =
       (y_col + fm) * static_cast<int64_t>(row_scales) + 16 * fn / group_size;
   scales += s_off;
@@ -2274,16 +2204,34 @@ template <typename T, int group_size, int bits, int WK, int BN, int TM>
         }
       }
     }
-    uint4 ws[TN][loads];
+    uint ws[TN][words];
     float sc[TN];
     float bs[TN];
     STEEL_PRAGMA_UNROLL
     for (short t = 0; t < TN; t++) {
       const device uint8_t* wt =
-          wl + 8 * t * static_cast<int64_t>(row_bytes) + k / pack_factor;
-      STEEL_PRAGMA_UNROLL
-      for (short l = 0; l < loads; l++) {
-        ws[t][l] = *(const device uint4*)(wt + 16 * l);
+          wl + 8 * t * static_cast<int64_t>(row_bytes) + k / 8 * bits;
+      if constexpr (words % 4 == 0) {
+        STEEL_PRAGMA_UNROLL
+        for (short l = 0; l < words; l += 4) {
+          const uint4 v = *(const device uint4*)(wt + 4 * l);
+          ws[t][l] = v.x;
+          ws[t][l + 1] = v.y;
+          ws[t][l + 2] = v.z;
+          ws[t][l + 3] = v.w;
+        }
+      } else if constexpr (words % 2 == 0) {
+        STEEL_PRAGMA_UNROLL
+        for (short l = 0; l < words; l += 2) {
+          const uint2 v = *(const device uint2*)(wt + 4 * l);
+          ws[t][l] = v.x;
+          ws[t][l + 1] = v.y;
+        }
+      } else {
+        STEEL_PRAGMA_UNROLL
+        for (short l = 0; l < words; l++) {
+          ws[t][l] = ((const device uint*)wt)[l];
+        }
       }
       const int64_t si =
           8 * t * static_cast<int64_t>(row_scales) + k / group_size;
@@ -2309,19 +2257,37 @@ template <typename T, int group_size, int bits, int WK, int BN, int TM>
         // each half reads as 1024 + q, and taking 1024 off again is exact.
         uint p[4];
         if constexpr (bits == 4) {
-          const uint lo = ws[t][0][g / 2];
-          const uint hi = ws[t][0][2 + g / 2];
+          const uint lo = ws[t][g / 2];
+          const uint hi = ws[t][2 + g / 2];
           const uint q = (g % 2) == 0 ? (lo & 0xffff) | (hi << 16)
                                       : (lo >> 16) | (hi & 0xffff0000);
           STEEL_PRAGMA_UNROLL
           for (short i = 0; i < 4; i++) {
             p[i] = (q >> (4 * i)) & 0x000f000f;
           }
-        } else {
+        } else if constexpr (bits == 8) {
           STEEL_PRAGMA_UNROLL
           for (short i = 0; i < 4; i++) {
-            p[i] = ((ws[t][0][g] >> (8 * i)) & 0xff) |
-                (((ws[t][1][g] >> (8 * i)) & 0xff) << 16);
+            p[i] = ((ws[t][g] >> (8 * i)) & 0xff) |
+                (((ws[t][4 + g] >> (8 * i)) & 0xff) << 16);
+          }
+        } else {
+          // Values 4g to 4g+3 and 16+4g to 16+4g+3, which can span two words
+          uint q[2];
+          STEEL_PRAGMA_UNROLL
+          for (short h = 0; h < 2; h++) {
+            const short bit = (16 * h + 4 * g) * bits;
+            const short word = bit / 32;
+            const short shift = bit % 32;
+            q[h] = ws[t][word] >> shift;
+            if (shift + 4 * bits > 32) {
+              q[h] |= ws[t][word + 1] << (32 - shift);
+            }
+          }
+          STEEL_PRAGMA_UNROLL
+          for (short i = 0; i < 4; i++) {
+            p[i] = ((q[0] >> (bits * i)) & mask) |
+                (((q[1] >> (bits * i)) & mask) << 16);
           }
         }
         STEEL_PRAGMA_UNROLL
@@ -2812,7 +2778,7 @@ template <typename T, int group_size, int bits, bool has_global_scale = false>
       s_strides,
       b_strides,
       tid);
-  qmv_fast_impl<T, group_size, bits, float16_t>(
+  qmv_fast_impl<T, group_size, bits, false, float16_t>(
       w,
       scales,
       biases,

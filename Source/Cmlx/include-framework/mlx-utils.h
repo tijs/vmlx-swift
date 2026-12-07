@@ -20,12 +20,6 @@
 
 namespace mlx::core {
 
-using StreamOrDevice = std::variant<
-    std::monostate,
-    Stream,
-    ThreadLocalStream,
-    Device,
-    Device::DeviceType>;
 MLX_API Stream to_stream(StreamOrDevice s);
 MLX_API Stream to_stream(StreamOrDevice s, Device default_);
 
@@ -86,7 +80,8 @@ MLX_API void set_printoptions(PrintOptions options);
 
 MLX_API PrintFormatter& get_global_formatter();
 
-/** Return whether current thread is the first one that called this function. */
+/** Check for the process main thread on Apple platforms and Linux.
+ * Elsewhere, compare with the thread ID from the first call. */
 bool is_main_thread();
 
 /** Holds information about floating-point types. */
@@ -104,6 +99,7 @@ struct MLX_API finfo {
 struct MLX_API iinfo {
   explicit iinfo(Dtype dtype);
   Dtype dtype;
+  int bits;
   int64_t min;
   uint64_t max;
 };
@@ -185,11 +181,13 @@ inline int next_power_of_2(int n) {
 namespace env {
 
 inline int max_ops_per_buffer(int default_value) {
-  return config::get("MLX_MAX_OPS_PER_BUFFER", default_value);
+  return config::get_cached(
+      config::MLX_MAX_OPS_PER_BUFFER, "MLX_MAX_OPS_PER_BUFFER", default_value);
 }
 
 inline int max_mb_per_buffer(int default_value) {
-  return config::get("MLX_MAX_MB_PER_BUFFER", default_value);
+  return config::get_cached(
+      config::MLX_MAX_MB_PER_BUFFER, "MLX_MAX_MB_PER_BUFFER", default_value);
 }
 
 inline bool metal_retain_bound_buffers() {
@@ -199,7 +197,7 @@ inline bool metal_retain_bound_buffers() {
 }
 
 inline bool enable_tf32() {
-  return config::get("MLX_ENABLE_TF32", 1);
+  return config::get_cached(config::MLX_ENABLE_TF32, "MLX_ENABLE_TF32", 1);
 }
 
 } // namespace env

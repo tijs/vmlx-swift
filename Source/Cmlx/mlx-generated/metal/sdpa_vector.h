@@ -210,7 +210,8 @@ template <typename T, int D, int V = D>
   }
 }
 
-template <typename T, int D, int V = D, int TK = 4>
+// Larger TK spills registers for head dim 512 (up to 3.6x slower on M5 Max).
+template <typename T, int D, int V = D, int TK = (D + V > 512 ? 2 : 4)>
 [[kernel]] void sdpa_vector_2pass_1(
     const device T* queries [[buffer(0)]],
     const device T* keys [[buffer(1)]],
@@ -300,7 +301,7 @@ template <typename T, int D, int V = D, int TK = 4>
   threadgroup uint packed_mask_words[32];
   const int mask_word_count = (N + blocks * 32 - 1) / (blocks * 32);
   bool use_packed_mask = false;
-  if (bool_mask) {
+  if (bool_mask && !has_window) {
     use_packed_mask = !do_causal && q_seq_len == 1 && mask_head_stride == 0 &&
         mask_kv_seq_stride == 1 && N > 32768 && mask_word_count <= 32;
     if (use_packed_mask) {
@@ -318,12 +319,13 @@ template <typename T, int D, int V = D, int TK = 4>
   }
   int next_mask_word = 0;
   uint active_mask_bits = 0;
-
-  int i = block_idx;
   const int stride_k_tok = blocks * int(k_seq_stride);
   const int stride_v_tok = blocks * int(v_seq_stride);
   const int stride_mask_tok =
       (bool_mask || float_mask) ? blocks * mask_kv_seq_stride : 0;
+
+  // For each key
+  int i = block_idx;
 
   // Prepare for windows
   int lo = 0;
@@ -339,7 +341,7 @@ template <typename T, int D, int V = D, int TK = 4>
     // the loop over keys for all blocks
     const int itr_sz = blocks * TK;
 
-    if (!use_packed_mask && min_valid_key > itr_sz) {
+    if (min_valid_key > itr_sz) {
       const int min_valid_off = (min_valid_key / itr_sz) * itr_sz;
 
       // Move the loop index up
