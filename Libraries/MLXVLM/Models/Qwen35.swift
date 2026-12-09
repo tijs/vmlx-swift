@@ -4639,7 +4639,7 @@ public class Qwen35: Module, VLMModel, HiddenStateCaptureModel, TokenEmbedderMod
                 MLX.eval(cache)
                 PrefillProgressReporter.reportCompletedUnits(end)
                 offset = end
-                PrefillAllocatorCache.finishChunk()
+                MLX.Memory.clearCache()
             }
             try Task.checkCancellation()
             return .logits(languageModel(
@@ -4690,7 +4690,7 @@ public class Qwen35: Module, VLMModel, HiddenStateCaptureModel, TokenEmbedderMod
                 MLX.eval(cache)
                 PrefillProgressReporter.reportCompletedUnits(end)
                 offset = end
-                PrefillAllocatorCache.finishChunk()
+                MLX.Memory.clearCache()
             }
             let output = languageModel(
                 inputIds[0..., offset...],

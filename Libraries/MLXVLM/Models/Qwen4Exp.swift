@@ -2474,7 +2474,7 @@ public final class Qwen4Exp: Module, VLMModel, Qwen4ExpModelDirectoryConfigurabl
                         beganWithEmptyCache: beganWithEmptyCache)
                     try error.check()
                     PrefillProgressReporter.reportCompletedUnits(offset)
-                    PrefillAllocatorCache.finishChunk()
+                    MLX.Memory.clearCache()
                 }
             }
             try Task.checkCancellation()

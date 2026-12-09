@@ -497,7 +497,7 @@ enum Inkling2InferenceKernels {
         ProcessInfo.processInfo.environment["VMLX_INKLING_FUSED_EXPERT_DOWN"] == "1"
 
     private static let expertDownTailKernel = {
-        FileHandle.standardError.write(Data("[inkling-trial] fused NVFP4 down tail active\n".utf8))
+        FileHandle.standardError.write(Data("[Inkling] fused NVFP4 down tail active\n".utf8))
         return MLXFast.metalKernel(
         name: "vmlx_inkling2_nvfp4_expert_down_tail",
         inputNames: [

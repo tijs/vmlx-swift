@@ -118,7 +118,7 @@ extension LLMModel {
                     try error.check()
                     PrefillProgressReporter.reportCompletedUnits(completed)
                     try error.check()
-                    if clearMetalCache { PrefillAllocatorCache.finishChunk() }
+                    if clearMetalCache { Memory.clearCache() }
                 }
             }
             let remainder = LMInput.Text(tokens: flatTokens, mask: flatMask)
