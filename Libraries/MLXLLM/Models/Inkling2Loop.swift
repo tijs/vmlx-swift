@@ -197,6 +197,7 @@ public final class Inkling2VisitCache: BaseKVCache, ActiveKVSpillCache {
     // A copied prefix keeps the arithmetic selected for its prefill step.
     fileprivate(set) var sharedDepth = false
     fileprivate var indexedHistory = false
+    fileprivate var usesReferenceDecodeRouting = false
     private var backingKeys: MLXArray?
     private var backingValues: MLXArray?
     private var writeIndex = 0
@@ -212,6 +213,11 @@ public final class Inkling2VisitCache: BaseKVCache, ActiveKVSpillCache {
         precondition(window > 0)
         self.window = window
         super.init()
+    }
+
+    /// Keep the reference router for single-token decode in this request.
+    public func useReferenceDecodeRouting() {
+        usesReferenceDecodeRouting = true
     }
 
     var convolutions: [MLXArray?] = Array(repeating: nil, count: 4)
@@ -307,6 +313,7 @@ public final class Inkling2VisitCache: BaseKVCache, ActiveKVSpillCache {
         let c = window.map { Inkling2VisitCache(window: $0) } ?? Inkling2VisitCache()
         c.indexedHistory = indexedHistory
         c.sharedDepth = sharedDepth
+        c.usesReferenceDecodeRouting = usesReferenceDecodeRouting
         c.keys = keys.map { $0 * 1 }; c.values = values.map { $0 * 1 }
         c.convolutions = convolutions.map { $0.map { $0 * 1 } }; c.offset = offset
         return c
@@ -1099,11 +1106,12 @@ final class InklingMoE:Module {
 
     func resetRouterOperands() { routerOperands.matrices = nil }
 
-    func route(_ x: MLXArray) -> (indices: MLXArray, weights: MLXArray) {
+    func route(_ x: MLXArray, allowFusedDecode: Bool = true) -> (indices: MLXArray, weights: MLXArray) {
         let weight = routerOperands.matrices?.weight ?? router
         let bias = routerOperands.matrices?.correction ?? correction
         let scale = routerOperands.gain
-        if let route = Inkling2InferenceKernels.fusedRoute(
+        if (allowFusedDecode || x.dim(1) != 1),
+           let route = Inkling2InferenceKernels.fusedRoute(
             x, weight: weight, storedWeight: router, bias: bias, scale: scale, topK: t.topK)
         {
             return route
@@ -1114,12 +1122,12 @@ final class InklingMoE:Module {
         return (routed[0], routed[1])
     }
 
-    func routedProjections(_ x: MLXArray) -> (experts: MLXArray, weights: MLXArray) {
-        let routed = route(x)
+    func routedProjections(_ x: MLXArray, allowFusedDecode: Bool = true) -> (experts: MLXArray, weights: MLXArray) {
+        let routed = route(x, allowFusedDecode: allowFusedDecode)
         return (experts(x, routed.indices), routed.weights)
     }
-    func callAsFunction(_ x:MLXArray)->MLXArray {
-        let routed = routedProjections(x)
+    func callAsFunction(_ x: MLXArray, allowFusedDecode: Bool = true) -> MLXArray {
+        let routed = routedProjections(x, allowFusedDecode: allowFusedDecode)
         return Inkling2CompiledPrimitives.combine(routed.experts, routed.weights)
     }
 }
@@ -1276,6 +1284,7 @@ final class InklingDecoderLayer:Module {
         } else {
             expertInput = postNorm(h).asType(x.dtype)
         }
+        let allowFusedDecode = cache?.usesReferenceDecodeRouting != true
         if Inkling2InferenceKernels.fusedPrefillExpertTailEnabled,
             Inkling2InferenceKernels.fusedConvolutionResidualEnabled,
             let cache, !cache.usesActiveKVSpill, Device.defaultDevice().deviceType == .gpu,
@@ -1302,7 +1311,7 @@ final class InklingDecoderLayer:Module {
             let old = cache.convolutions[mlpConv.index] ?? .zeros([1, 3, 2304])
             let convWeight = mlpConv.conv.weight
             if Inkling2InferenceKernels.fusedExpertDownEnabled, mlp.experts.down.quant?.mode == "nvfp4" {
-                let routed = mlp.route(expertInput)
+                let routed = mlp.route(expertInput, allowFusedDecode: allowFusedDecode)
                 let activation = mlp.experts.decodeActivation(expertInput, indices: routed.indices)
                 if let result = Inkling2InferenceKernels.expertDownTail(
                     activation, indices: routed.indices, scores: routed.weights,
@@ -1312,14 +1321,14 @@ final class InklingDecoderLayer:Module {
                     return result[0]
                 }
             }
-            let routed = mlp.routedProjections(expertInput)
+            let routed = mlp.routedProjections(expertInput, allowFusedDecode: allowFusedDecode)
             let result = Inkling2InferenceKernels.expertTail(
                 routed.experts, scores: routed.weights, state: old,
                 weight: convWeight, residual: mlpResidual)
             cache.convolutions[mlpConv.index] = result[1]
             return result[0]
         }
-        let mixedExperts = mlp(expertInput)
+        let mixedExperts = mlp(expertInput, allowFusedDecode: allowFusedDecode)
         return mlpConv(mixedExperts, cache, adding: mlpResidual, outputType: x.dtype)
     }
 }
