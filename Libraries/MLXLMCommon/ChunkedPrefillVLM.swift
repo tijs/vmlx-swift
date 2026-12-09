@@ -78,3 +78,25 @@ public func chunkedPrefillEmbedding<Result>(
     let finalChunk = inputEmbedding[0..., offset..., 0...]
     return step(finalChunk)
 }
+
+/// Keep a small reusable allocator cache between resident prefill chunks when
+/// requested by a serving profile. KV evaluation and progress are unchanged.
+package enum PrefillAllocatorCache {
+    private static let retainedBytes = {
+        guard let value = ProcessInfo.processInfo.environment["VMLX_PREFILL_RETAIN_CACHE_BYTES"],
+              let bytes = Int(value), (1...(512 << 20)).contains(bytes) else { return 0 }
+        return bytes
+    }()
+
+    private static let reportRetention: Void = {
+        FileHandle.standardError.write(Data("[vmlx] retaining bounded resident prefill allocator cache\n".utf8))
+    }()
+
+    package static func finishChunk() {
+        guard retainedBytes > 0, Memory.cacheMemory <= retainedBytes else {
+            Memory.clearCache()
+            return
+        }
+        _ = reportRetention
+    }
+}

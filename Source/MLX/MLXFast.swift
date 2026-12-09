@@ -172,6 +172,40 @@ public enum MLXFast {
         return MLXArray(result)
     }
 
+    package static func inklingGroupedGateUp(
+        input: MLXArray, indices: MLXArray,
+        gate: MLXArray, up: MLXArray, gateScales: MLXArray, upScales: MLXArray,
+        gateOuter: MLXArray?, upOuter: MLXArray?, nvfp4: Bool,
+        down: MLXArray?, downScales: MLXArray?, downOuter: MLXArray?, routeOrder: MLXArray?,
+        stream: StreamOrDevice = .default
+    ) -> MLXArray? {
+        var result = mlx_array_new()
+        let emptyOuter = MLXArray(Float(0))
+        if vmlx_inkling_mpp_gate_up(
+            &result, input.ctx, indices.ctx, gate.ctx, up.ctx, gateScales.ctx, upScales.ctx,
+            (gateOuter ?? emptyOuter).ctx, (upOuter ?? emptyOuter).ctx,
+            (down ?? emptyOuter).ctx, (downScales ?? emptyOuter).ctx, (downOuter ?? emptyOuter).ctx,
+            (routeOrder ?? emptyOuter).ctx, nvfp4, down != nil, stream.ctx) != 0
+        {
+            mlx_array_free(result)
+            return nil
+        }
+        return MLXArray(result)
+    }
+
+    /// Full attention with a projected relative bias and a trailing zero K/V sink.
+    /// Bias rows store the distance buckets followed by that query's sink score.
+    package static func scaledDotProductAttentionWithRelativeBand(
+        queries: MLXArray, keys: MLXArray, values: MLXArray, scale: Float,
+        bias: MLXArray, windowSize: Int, stream: StreamOrDevice = .default
+    ) -> MLXArray {
+        var result = mlx_array_new()
+        vmlx_inkling_relative_band_attention(
+            &result, queries.ctx, keys.ctx, values.ctx, scale, bias.ctx,
+            Int32(windowSize), stream.ctx)
+        return MLXArray(result)
+    }
+
     public enum ScaledDotProductAttentionMaskMode {
         case none
         case array(MLXArray)

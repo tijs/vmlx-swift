@@ -20,6 +20,11 @@ enum Inkling2CompiledPrimitives {
         [clipEager(args[0], threshold: args[1], scale: args[2])]
     }
     static func clip(_ x: MLXArray, threshold: Float, scale: MLXArray?) -> MLXArray {
+        if Inkling2InferenceKernels.fusedL2ClipEnabled,
+            let result = Inkling2InferenceKernels.fusedL2Clip(x, threshold: threshold, scale: scale)
+        {
+            return result
+        }
         let limit = MLXArray(threshold)
         if useCompiled {
             if let scale { return clipScaled([x, limit, scale])[0] }

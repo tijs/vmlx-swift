@@ -1405,6 +1405,12 @@ struct AttnMaskParams {
   int64_t M_strides[3]; ///< Mask  strides (B, H, qL, kL = 1)
 };
 
+struct AttnRelativeBandParams {
+  int64_t M_strides[3]; ///< Compact bias strides (B, H, qL, distance = 1)
+  int relative_extent;
+  int relative_window;
+};
+
 } // namespace steel
 } // namespace mlx
 
@@ -1856,14 +1862,15 @@ template <
     int WM,
     int WN,
     typename MaskType = float,
-    typename AccumType = float>
+    typename AccumType = float,
+    bool RelativeBand = false>
 [[kernel, max_total_threads_per_threadgroup(WM * WN * 32)]] void attention(
     const device T* Q [[buffer(0)]],
     const device T* K [[buffer(1)]],
     const device T* V [[buffer(2)]],
     device T* O [[buffer(3)]],
     const constant AttnParams* params [[buffer(4)]],
-    const constant AttnMaskParams* mask_params [[buffer(5), function_constant(has_mask)]],
+    const constant metal::conditional_t<RelativeBand, AttnRelativeBandParams, AttnMaskParams>* mask_params [[buffer(5), function_constant(has_mask)]],
     const device MaskType* mask [[buffer(6), function_constant(has_mask)]],
     const device T* sinks [[buffer(7), function_constant(has_sinks)]],
     device float* lse [[buffer(8), function_constant(save_lse)]],
@@ -2145,7 +2152,23 @@ template <
 #endif
 
   // Loop over KV seq length
+  const int sink_key = params->kL - 1;
+  const int first_query = int(tid.x) * BQ + params->qL_off - 1;
+  const int last_query = min((int(tid.x) + 1) * BQ, params->qL) + params->qL_off - 2;
   for (int kb = kb_start; kb < kb_lim; kb++) {
+    if constexpr (RelativeBand) {
+      const int first_key = kb * BK;
+      const int oldest_visible = mask_params->relative_window > 0
+          ? max(0, first_query - mask_params->relative_window + 1)
+          : 0;
+      if (kb != sink_key / BK &&
+          (first_key > last_query || first_key + BK <= oldest_visible)) {
+        loader_k.next();
+        loader_v.next();
+        continue;
+      }
+    }
+
     // Load K block and apply scale
     threadgroup_barrier(mem_flags::mem_threadgroup);
     if (!align_K && kb == (params->NK_aligned)) {
@@ -2288,15 +2311,41 @@ template <
 
           frag_t mfrag;
 
-          MMAFrag_mask_t::load_safe(
-              mfrag,
-              mask,
-              int64_t(mask_params->M_strides[2]),
-              Int<1>{},
-              params->qL,
-              params->kL,
-              row_pos,
-              col_pos);
+          if constexpr (RelativeBand) {
+            const int extent = mask_params->relative_extent;
+            const int window = mask_params->relative_window;
+            STEEL_PRAGMA_UNROLL
+            for (short r = 0; r < MMAFrag_mask_t::kElemRows; ++r) {
+              const int query = row_pos + r;
+              STEEL_PRAGMA_UNROLL
+              for (short c = 0; c < MMAFrag_mask_t::kElemCols; ++c) {
+                const int key = col_pos + c;
+                const int distance = params->qL_off - 1 + query - key;
+                const int i = r * MMAFrag_mask_t::kElemCols + c;
+                if (query >= params->qL || key >= params->kL) {
+                  mfrag[i] = 0;
+                } else if (key == sink_key) {
+                  mfrag[i] = mask[int64_t(query) * mask_params->M_strides[2] + extent];
+                } else if (distance < 0 || (window > 0 && distance >= window)) {
+                  mfrag[i] = MaskType(-1e30f);
+                } else {
+                  mfrag[i] = distance < extent
+                      ? mask[int64_t(query) * mask_params->M_strides[2] + distance]
+                      : MaskType(0);
+                }
+              }
+            }
+          } else {
+            MMAFrag_mask_t::load_safe(
+                mfrag,
+                mask,
+                int64_t(mask_params->M_strides[2]),
+                Int<1>{},
+                params->qL,
+                params->kL,
+                row_pos,
+                col_pos);
+          }
 
           STEEL_PRAGMA_UNROLL
           for (short jj = 0; jj < stile_t::MMAFrag_t::kElemsPerFrag; jj++) {

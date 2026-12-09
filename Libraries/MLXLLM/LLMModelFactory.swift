@@ -2457,7 +2457,10 @@ public final class LLMModelFactory: ModelFactory {
             loadPreservedMTP: loadNativeMTP,
             bonsaiTransform: bonsaiPlan)
 
-        (model as? Inkling2LoopModel)?.prepareAttentionWeightsForInference()
+        if let inkling = model as? Inkling2LoopModel {
+            inkling.prepareAttentionWeightsForInference()
+            inkling.prepareControllerWeightsForInference()
+        }
 
         if model is Qwen35Model || model is Qwen35TextModel {
             SwitchGLU.prepareQwen35ResidentBanks(in: model)

@@ -676,6 +676,22 @@ struct BaseMMAFrag<T, 8, 8> {
     D = reinterpret_cast<thread frag_type&>(D_mat.thread_elements());
   }
 
+  template <typename Input>
+  METAL_FUNC static constexpr void mma(
+      thread frag_type& D,
+      thread metal::vec<Input, kElemsPerFrag>& A,
+      thread metal::vec<Input, kElemsPerFrag>& B,
+      thread frag_type& C) {
+    using InputFrag = metal::vec<Input, kElemsPerFrag>;
+    metal::simdgroup_matrix<Input, kFragRows, kFragCols> A_mat, B_mat;
+    mat_type D_mat, C_mat;
+    reinterpret_cast<thread InputFrag&>(A_mat.thread_elements()) = A;
+    reinterpret_cast<thread InputFrag&>(B_mat.thread_elements()) = B;
+    reinterpret_cast<thread frag_type&>(C_mat.thread_elements()) = C;
+    simdgroup_multiply_accumulate(D_mat, A_mat, B_mat, C_mat);
+    D = reinterpret_cast<thread frag_type&>(D_mat.thread_elements());
+  }
+
   METAL_FUNC static constexpr void mma(
       thread mat_type& D,
       thread mat_type& A,
@@ -928,7 +944,8 @@ template <
     short lda_tgp,
     short ldb_tgp,
     typename AccumType = float,
-    typename Epilogue = TransformNone<U, AccumType>>
+    typename Epilogue = TransformNone<U, AccumType>,
+    bool NativeInputFragments = false>
 struct BlockMMA {
   // MMAFrag size
   STEEL_CONST short kFragSize = 8;
@@ -957,8 +974,10 @@ struct BlockMMA {
   STEEL_CONST short tile_stride_b = kFragSize * B_str_k;
 
   // Simdgroup matrices
-  MMATile<AccumType, TM, 1, MMAFrag_acc_t> Atile;
-  MMATile<AccumType, 1, TN, MMAFrag_acc_t> Btile;
+  using InputType = metal::conditional_t<NativeInputFragments, T, AccumType>;
+  using InputFrag = BaseMMAFrag<InputType, kFragSize, kFragSize>;
+  MMATile<InputType, TM, 1, InputFrag> Atile;
+  MMATile<InputType, 1, TN, InputFrag> Btile;
   MMATile<AccumType, TM, TN, MMAFrag_acc_t> Ctile;
 
   // Offsets within threadgroup

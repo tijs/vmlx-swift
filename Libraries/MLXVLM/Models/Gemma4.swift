@@ -1446,7 +1446,7 @@ public class Gemma4: Module, VLMModel, KVCacheDimensionProvider, ModalityBearing
                 MLX.eval(cache)
                 PrefillProgressReporter.reportCompletedUnits(end)
                 offset = end
-                MLX.Memory.clearCache()
+                PrefillAllocatorCache.finishChunk()
             }
             out = languageModel(
                 llmTokens[0..., offset...],

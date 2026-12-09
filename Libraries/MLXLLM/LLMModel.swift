@@ -22,6 +22,18 @@ extension LLMModel {
     public func prepare(_ input: LMInput, cache: [KVCache], windowSize: Int?) throws
         -> PrepareResult
     {
+        try prepare(input, cache: cache, windowSize: windowSize) { chunk, cache in
+            _ = try generationForward(chunk, cache: cache, state: nil)
+        }
+    }
+
+    func prepare(
+        _ input: LMInput, cache: [KVCache], windowSize: Int?,
+        clearMetalCache: Bool = true, overlapCacheEvaluation: Bool = false,
+        buildRemainder: ((LMInput.Text) throws -> PrepareResult?)? = nil,
+        updateCache: (LMInput.Text, [KVCache]?) throws -> Void
+    ) throws -> PrepareResult
+    {
         // Captured MLX errors must stop preparation at the failing chunk,
         // rather than surfacing only after later chunks and progress advance.
         return try withError { error -> PrepareResult in
@@ -59,6 +71,12 @@ extension LLMModel {
             // Prepare the prompt in chunks if larger than the prefill size.
             // Clear Metal cache between chunks to reduce memory pressure,
             // matching Python mlx-lm behavior. Critical for MoE models.
+            var pending: (arrays: [MLXArray], completed: Int)?
+            defer {
+                // A failed or cancelled request still owns the submitted chunk
+                // until all of its writes on the existing stream are complete.
+                if let pending { MLX.eval(pending.arrays) }
+            }
             while flatTokens.size > prefillStepSize {
                 // Prefill is the only long-running generation phase with no
                 // cancellation points: a client that disconnects mid-prefill
@@ -75,19 +93,50 @@ extension LLMModel {
                 let chunkTokens = flatTokens[..<prefillStepSize][.newAxis, 0...]
                 let chunkMask = flatMask.map { $0[..<prefillStepSize] }
                 let chunkText = LMInput.Text(tokens: chunkTokens, mask: chunkMask)
-                _ = try generationForward(chunkText, cache: cache.isEmpty ? nil : cache, state: nil)
-                try error.check()
-                MLX.eval(cache)
+                try updateCache(chunkText, cache.isEmpty ? nil : cache)
                 try error.check()
                 flatTokens = flatTokens[prefillStepSize...]
                 if let m = flatMask { flatMask = m[prefillStepSize...] }
-                PrefillProgressReporter.reportCompletedUnits(
-                    input.text.tokens.size - flatTokens.size)
+                let completed = input.text.tokens.size - flatTokens.size
+                if overlapCacheEvaluation {
+                    // This chunk's Swift graph is built while the previous
+                    // one runs. Drain it before submitting any new GPU work
+                    // so two chunks never compete for the allocator.
+                    if let previous = pending {
+                        MLX.eval(previous.arrays)
+                        pending = nil
+                        try error.check()
+                        try Task.checkCancellation()
+                        PrefillProgressReporter.reportCompletedUnits(previous.completed)
+                    }
+                    let arrays = cache.flatMap { $0.innerState() }
+                    MLX.asyncEval(arrays)
+                    pending = (arrays, completed)
+                    try error.check()
+                } else {
+                    MLX.eval(cache)
+                    try error.check()
+                    PrefillProgressReporter.reportCompletedUnits(completed)
+                    try error.check()
+                    if clearMetalCache { PrefillAllocatorCache.finishChunk() }
+                }
+            }
+            let remainder = LMInput.Text(tokens: flatTokens, mask: flatMask)
+            var prepared: PrepareResult?
+            if let previous = pending {
+                try Task.checkCancellation()
                 try error.check()
-                Memory.clearCache()
+                // The builder only builds arrays. The caller evaluates them
+                // after the preceding chunk has completed.
+                prepared = try buildRemainder?(remainder)
+                MLX.eval(previous.arrays)
+                pending = nil
+                try error.check()
+                try Task.checkCancellation()
+                PrefillProgressReporter.reportCompletedUnits(previous.completed)
             }
 
-            // Return the remainder as a 1D `[T]` tensor regardless of the
+            // Return a token remainder as a 1D `[T]` tensor regardless of the
             // caller's original rank. Downstream consumers —
             // `TokenIterator.step(previous:)` and
             // `BatchEngine.stepPrefill`'s post-prepare forward — both expect
@@ -96,7 +145,7 @@ extension LLMModel {
             // would cause them to produce a 3D `[1, 1, T]` input and crash
             // the forward pass.
             try error.check()
-            return .tokens(LMInput.Text(tokens: flatTokens, mask: flatMask))
+            return prepared ?? .tokens(remainder)
         }
     }
 
