@@ -1702,12 +1702,15 @@ public final class Inkling2LoopModel:Module,LLMModel,KVCacheDimensionProvider,Th
     }
 
     /// Allocate visit-local history in blocks when the caller selects long generation.
-    public func newCache(
-        parameters: GenerateParameters?, indexedHistory: Bool, optimizedPrefill: Bool = false
-    ) -> [KVCache] {
-        let sharedDepth = optimizedPrefill
-            || Self.useSharedDepth(policy: Self.depthPolicy, step: parameters?.prefillStepSize)
+    public func newCache(parameters: GenerateParameters?, indexedHistory: Bool) -> [KVCache] {
+        let sharedDepth = Self.useSharedDepth(policy: Self.depthPolicy, step: parameters?.prefillStepSize)
         return makeVisitCaches(bounded: boundedLocalKV, sharedDepth: sharedDepth, indexedHistory: indexedHistory)
+    }
+
+    /// State layout for the tuned resident prefill, with shared depth reductions
+    /// and indexed history limited to this request.
+    public func newIndexedPrefillCache() -> [KVCache] {
+        makeVisitCaches(bounded: boundedLocalKV, sharedDepth: true, indexedHistory: true)
     }
 
 #if canImport(Darwin)
