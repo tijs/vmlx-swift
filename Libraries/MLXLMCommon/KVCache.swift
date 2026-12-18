@@ -1596,6 +1596,55 @@ public class QuantizedRotatingKVCache: BaseKVCache, QuantizedKVCacheProtocol {
         return (keys!, values!)
     }
 
+    /// Earlier queries in a multi-row forward need the ring as it looked
+    /// before later queries arrived. Keep that attention span temporarily and
+    /// retain only the final window in the cache.
+    func updateForSharedAttention(keys newKeys: MLXArray, values newValues: MLXArray) -> (
+        (MLXArray, MLXArray, MLXArray?), (MLXArray, MLXArray, MLXArray?)
+    ) {
+        guard newKeys.dim(2) > 1 else {
+            return updateQuantized(keys: newKeys, values: newValues)
+        }
+
+        func trim(_ array: MLXArray, to capacity: Int) -> MLXArray {
+            let count = array.dim(2)
+            guard count > capacity else { return array }
+            let sink = min(keep, capacity)
+            let start = count - (capacity - sink)
+            if sink == 0 { return array[.ellipsis, start..., 0...] }
+            if capacity == sink { return array[.ellipsis, ..<sink, 0...] }
+            return concatenated([
+                array[.ellipsis, ..<sink, 0...], array[.ellipsis, start..., 0...],
+            ], axis: 2)
+        }
+
+        func span(
+            _ history: (MLXArray, MLXArray, MLXArray?)?, _ rows: MLXArray
+        ) -> (MLXArray, MLXArray, MLXArray?) {
+            let next = quantized(rows, groupSize: groupSize, bits: bits, mode: mode)
+            guard let history, maxCacheSize > 1 else {
+                return (next.wq, next.scales, next.biases)
+            }
+            func append(_ previous: MLXArray, _ current: MLXArray) -> MLXArray {
+                concatenated([trim(previous, to: maxCacheSize - 1), current], axis: 2)
+            }
+            let bias = if let previous = history.2, let current = next.biases {
+                Optional(append(previous, current))
+            } else {
+                nil as MLXArray?
+            }
+            return (append(history.0, next.wq), append(history.1, next.scales), bias)
+        }
+
+        let k = span(keys, newKeys)
+        let v = span(values, newValues)
+        keys = treeMap({ trim($0, to: maxCacheSize) }, k)
+        values = treeMap({ trim($0, to: maxCacheSize) }, v)
+        idx = keys!.0.dim(2)
+        offset += newKeys.dim(2)
+        return (k, v)
+    }
+
     /// Required by the KVCache protocol but not intended for the quantized
     /// path — `attentionWithCacheUpdate` routes quantized caches through
     /// `updateQuantized` (same contract as `QuantizedKVCache`).

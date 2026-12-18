@@ -342,11 +342,7 @@ class Gemma4Attention: Module {
             keysT = applyRotaryPosition(rope, to: keysT, cache: cache)
             queries = applyRotaryPosition(rope, to: queries, cache: cache)
 
-            if let cache {
-                (cachedKeys, cachedValues) = cache.update(keys: keysT, values: valuesT)
-            } else {
-                (cachedKeys, cachedValues) = (keysT, valuesT)
-            }
+            (cachedKeys, cachedValues) = updateSharedAttentionCache(cache, keys: keysT, values: valuesT)
         }
 
         // Load.swift casts fp16 params to bf16 at load time, so attention
@@ -775,8 +771,8 @@ public class Gemma4Model: Module {
             slidingLayerIdx < $0.count ? $0[slidingLayerIdx] : nil
         }
 
-        let globalMask = createAttentionMask(h: h, cache: globalCache)
-        let slidingWindowMask = createAttentionMask(
+        let globalMask = createSharedKVAttentionMask(h: h, cache: globalCache)
+        let slidingWindowMask = createSharedKVAttentionMask(
             h: h, cache: slidingCache, windowSize: config.slidingWindow)
 
         // Track intermediates for KV sharing.
