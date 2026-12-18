@@ -759,7 +759,7 @@ private class TextAttn: Module {
             let vT = v.transposed(0, 2, 1, 3); var kT = k.transposed(0, 2, 1, 3)
             kT = applyRotaryPosition(rope, to: kT, cache: cache)
             q = applyRotaryPosition(rope, to: q, cache: cache)
-            if let cache { (cK, cV) = cache.update(keys: kT, values: vT) } else { (cK, cV) = (kT, vT) }
+            (cK, cV) = updateSharedAttentionCache(cache, keys: kT, values: vT)
         }
         // vmlx #52 text-path: Gemma 4 text attention scores can exceed
         // fp16 max (±65504) on long contexts, especially in combination
@@ -1035,7 +1035,8 @@ private class TextModel: Module {
         let sIdx = lt.firstIndex(of: "sliding_attention") ?? 0
         let gc: KVCache? = cache.flatMap { gIdx < $0.count ? $0[gIdx] : nil }
         let sc: KVCache? = cache.flatMap { sIdx < $0.count ? $0[sIdx] : nil }
-        let gm = createAttentionMask(h: h, cache: gc); let sm = createAttentionMask(h: h, cache: sc, windowSize: cfg.slidingWindow)
+        let gm = createSharedKVAttentionMask(h: h, cache: gc)
+        let sm = createSharedKVAttentionMask(h: h, cache: sc, windowSize: cfg.slidingWindow)
 
         precondition(
             pliList.count == layers.count,

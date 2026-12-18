@@ -92,6 +92,46 @@ public func mlaScaledDotProductAttention(
     )
 }
 
+/// Gemma shares dense attention inputs with later layers. Quantized caches
+/// still own packed state; dequantize only the span needed by this forward.
+public func updateSharedAttentionCache(
+    _ cache: KVCache?, keys: MLXArray, values: MLXArray
+) -> (MLXArray, MLXArray) {
+    guard let cache else { return (keys, values) }
+    guard let quantized = cache as? QuantizedKVCacheProtocol else {
+        return cache.update(keys: keys, values: values)
+    }
+    let (packedKeys, packedValues) = if let ring = cache as? QuantizedRotatingKVCache {
+        ring.updateForSharedAttention(keys: keys, values: values)
+    } else {
+        quantized.updateQuantized(keys: keys, values: values)
+    }
+    return (
+        dequantized(packedKeys.0, scales: packedKeys.1, biases: packedKeys.2,
+            groupSize: quantized.groupSize, bits: quantized.bits, mode: quantized.mode, dtype: keys.dtype),
+        dequantized(packedValues.0, scales: packedValues.1, biases: packedValues.2,
+            groupSize: quantized.groupSize, bits: quantized.bits, mode: quantized.mode, dtype: values.dtype)
+    )
+}
+
+/// Match the temporal span supplied by ``updateSharedAttentionCache(_:keys:values:)``.
+public func createSharedKVAttentionMask(
+    h: MLXArray, cache: KVCache?, windowSize: Int? = nil
+) -> MLXFast.ScaledDotProductAttentionMaskMode {
+    guard let ring = cache as? QuantizedRotatingKVCache else {
+        return createAttentionMask(h: h, cache: cache, windowSize: windowSize)
+    }
+    let queries = h.dim(1)
+    let window = windowSize ?? ring.maxCacheSize
+    let retained = ring.keys?.0.dim(2) ?? 0
+    if queries == 1, retained < window || window >= ring.maxCacheSize {
+        return .none
+    }
+    let past = min(retained, ring.maxCacheSize - 1)
+    if past + queries <= window, queries > 1 { return .causal }
+    return .array(createCausalMask(n: queries, offset: past, windowSize: window))
+}
+
 public func attentionWithCacheUpdate(
     queries: MLXArray,
     keys: MLXArray,
