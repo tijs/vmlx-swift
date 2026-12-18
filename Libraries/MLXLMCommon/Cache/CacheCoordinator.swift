@@ -128,6 +128,7 @@ public final class CacheCoordinator: @unchecked Sendable {
 
     private let visitLock = NSLock()
     private var visitEntry: (key: VisitPrefixKey, snapshot: RetainedPromptCacheSnapshot)?
+    private var visitExtension: (key: VisitPrefixKey, snapshot: RetainedPromptCacheSnapshot)?
     private var visitGeneration: UInt64 = 0
     private var visitHits = 0
     private var visitMisses = 0
@@ -144,17 +145,40 @@ public final class CacheCoordinator: @unchecked Sendable {
             if let key {
                 if visitEntry?.key == key { visitHits += 1 } else { visitMisses += 1 }
             }
-            if visitEntry?.key != key { visitEntry = nil }
+            if key == nil || visitEntry?.key != key {
+                visitEntry = nil
+                visitExtension = nil
+            }
             return (visitGeneration, visitEntry?.snapshot)
         }
     }
 
-    func storeVisitPrefix(_ key: VisitPrefixKey, generation: UInt64, cache: [KVCache]) {
+    // An extension shares the root's generation and memory allowance. Drop
+    // mismatches before reserving a replacement so the root stays usable.
+    func visitContinuation(_ key: VisitPrefixKey, generation: UInt64) -> RetainedPromptCacheSnapshot? {
+        visitLock.withLock {
+            guard generation == visitGeneration else { return nil }
+            if visitExtension?.key != key { visitExtension = nil }
+            return visitExtension?.snapshot
+        }
+    }
+
+    func storeVisitPrefix(_ key: VisitPrefixKey, generation: UInt64, cache: [KVCache],
+                          extending root: VisitPrefixKey? = nil) {
         guard cache.count == 48,
               cache.allSatisfy({ $0.offset == key.tokens.count && $0.state.count == 6 }),
               let snapshot = retainPromptSnapshot(from: cache, copy: true) else { return }
         visitLock.withLock {
-            if visitGeneration == generation { visitEntry = (key, snapshot) }
+            guard visitGeneration == generation else { return }
+            if let root {
+                guard visitEntry?.key == root, key.model == root.model, key.salt == root.salt,
+                      key.step == root.step, key.tokens.count > root.tokens.count,
+                      key.tokens.starts(with: root.tokens) else { return }
+                visitExtension = (key, snapshot)
+            } else {
+                visitEntry = (key, snapshot)
+                visitExtension = nil
+            }
         }
     }
 
