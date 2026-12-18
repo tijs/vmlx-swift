@@ -848,6 +848,10 @@ public class Gemma4TextModel: Module, LLMModel {
         super.init()
     }
 
+    // E4B's 4-bit projection uses a different reduction for one row.
+    // Preserve the shipped matrix projection inside upstream's last-row scope.
+    private let compactSamplingHead = RuntimeEnvironment.value("VMLX_GEMMA4_COMPACT_HEAD") != "0"
+
     public func callAsFunction(_ inputs: MLXArray, cache: [KVCache]? = nil) -> MLXArray {
         // Pad cache with nil for KV-shared layers (cache array may be shorter than layer count)
         let cacheArray: [KVCache?]? = cache.map { c in
@@ -857,14 +861,27 @@ public class Gemma4TextModel: Module, LLMModel {
                     count: max(0, config.numHiddenLayers - c.count))
         }
         var out = model(inputs, cache: cacheArray)
-        if PrefillLastRowLogitsScope.isActive, out.ndim >= 2, out.dim(1) > 1 {
-            out = out[0..., (out.dim(1) - 1)..., 0...]
+        let lastRowOnly = PrefillLastRowLogitsScope.isActive && out.ndim == 3 && out.dim(1) > 1
+        let isE4B4Bit = lastRowOnly && out.dim(0) == 1
+            && config.hiddenSize == 2560 && config.numHiddenLayers == 42
+            && config.vocabSize == 262144 && config.numKvSharedLayers == 18
+            && config.tieWordEmbeddings && (model.embedTokens as? QuantizedEmbedding)?.bits == 4
+        if isE4B4Bit {
+            if compactSamplingHead && out.dim(1) > 32 && out.dim(1) <= 64 {
+                out = out[0..., (-32)..., 0...]
+            }
+        } else if lastRowOnly {
+            out = out[0..., (-1)..., 0...]
         }
 
         if let lmHead {
             out = lmHead(out)
         } else {
             out = model.embedTokens.asLinear(out)
+        }
+
+        if isE4B4Bit {
+            out = out[0..., (-1)..., 0...]
         }
 
         if let cap = config.finalLogitSoftcapping, cap > 0 {
