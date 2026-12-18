@@ -843,7 +843,29 @@ public class Gemma4TextModel: Module, LLMModel {
         super.init()
     }
 
+    // E4B's 4-bit head switches to a different reduction for one row.
+    // Keep a full 32-row tile to preserve the matrix path during sampling.
+    // Scoring and speculative verification still need every logit row.
+    private let compactSamplingHead =
+        ProcessInfo.processInfo.environment["VMLX_GEMMA4_COMPACT_HEAD"] != "0"
+
+    public func generationForward(
+        _ input: LMInput.Text, cache: [KVCache]?, state: LMOutput.State?
+    ) throws -> LMOutput {
+        let tokens = input.tokens
+        let compact = compactSamplingHead && tokens.ndim == 2 && tokens.dim(0) == 1
+            && tokens.dim(1) > 32 && tokens.dim(1) <= 64
+            && config.hiddenSize == 2560 && config.numHiddenLayers == 42
+            && config.vocabSize == 262144 && config.numKvSharedLayers == 18
+            && config.tieWordEmbeddings && (model.embedTokens as? QuantizedEmbedding)?.bits == 4
+        return LMOutput(logits: forward(tokens, cache: cache, compact: compact))
+    }
+
     public func callAsFunction(_ inputs: MLXArray, cache: [KVCache]? = nil) -> MLXArray {
+        forward(inputs, cache: cache, compact: false)
+    }
+
+    private func forward(_ inputs: MLXArray, cache: [KVCache]?, compact: Bool) -> MLXArray {
         // Pad cache with nil for KV-shared layers (cache array may be shorter than layer count)
         let cacheArray: [KVCache?]? = cache.map { c in
             c.map { $0 as KVCache? }
@@ -852,6 +874,7 @@ public class Gemma4TextModel: Module, LLMModel {
                     count: max(0, config.numHiddenLayers - c.count))
         }
         var out = model(inputs, cache: cacheArray)
+        if compact { out = out[0..., (-32)..., 0...] }
 
         if let lmHead {
             out = lmHead(out)
