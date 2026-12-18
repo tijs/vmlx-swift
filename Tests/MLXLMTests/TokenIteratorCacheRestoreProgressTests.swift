@@ -54,6 +54,7 @@ private final class CacheRestoreProgressRecorder: @unchecked Sendable {
 /// tokens. Cache values record the tokens actually forwarded through the model.
 private class PostAnswerBoundaryModel: Module, LanguageModel, @unchecked Sendable {
     var vocabularySize: Int { 32 }
+    var headDimension: Int { 1 }
 
     func newCache(parameters: GenerateParameters?) -> [KVCache] {
         [KVCacheSimple(), RotatingKVCache(maxSize: 16, keep: 0)]
@@ -66,8 +67,13 @@ private class PostAnswerBoundaryModel: Module, LanguageModel, @unchecked Sendabl
     func callAsFunction(_ inputs: MLXArray, cache: [KVCache]?) -> MLXArray {
         let tokens = inputs.reshaped([-1])
         let values = tokens.asType(.float32).reshaped(1, 1, -1, 1)
+            + MLXArray.zeros([1, 1, 1, headDimension])
         for layer in cache ?? [] {
-            _ = layer.update(keys: values, values: values)
+            if let quantized = layer as? QuantizedKVCache {
+                _ = quantized.updateQuantized(keys: values, values: values)
+            } else {
+                _ = layer.update(keys: values, values: values)
+            }
         }
         let last = tokens[-1].item(Int.self)
         let next = last == 1 ? 10 : last == 10 ? 11 : 12
@@ -80,7 +86,72 @@ private class PostAnswerBoundaryModel: Module, LanguageModel, @unchecked Sendabl
 private final class ToolBoundaryModel: PostAnswerBoundaryModel,
     ToolCallTurnBoundaryModel, @unchecked Sendable {}
 
+private final class Int8ToolBoundaryModel: PostAnswerBoundaryModel,
+    ToolCallTurnBoundaryModel, @unchecked Sendable
+{
+    override var headDimension: Int { 64 }
+
+    override func newCache(parameters: GenerateParameters?) -> [KVCache] {
+        [KVCacheSimple()]
+    }
+}
+
 final class TokenIteratorCacheRestoreProgressTests: XCTestCase {
+    func testAffineInt8ToolCallBoundaryRoundTripsOnDisk() throws {
+        let lock = lockSerializedMLXTest()
+        defer { lock.unlock() }
+        for settings in [
+            GenerateParameters(maxTokens: 8, kvMode: .affine(bits: 8), temperature: 0),
+            GenerateParameters(maxTokens: 8, kvBits: 8, temperature: 0),
+        ] {
+            let directory = FileManager.default.temporaryDirectory
+                .appendingPathComponent(UUID().uuidString)
+            defer { try? FileManager.default.removeItem(at: directory) }
+            let coordinator = CacheCoordinator(config: CacheCoordinatorConfig(
+                usePagedCache: true, enableDiskCache: true, diskCacheDir: directory,
+                modelKey: "int8-tool-call-boundary"))
+            let model = Int8ToolBoundaryModel()
+            let input = LMInput(tokens: MLXArray([Int32(1)]))
+            var iterator = try TokenIterator(
+                input: input, model: model, parameters: settings,
+                cacheCoordinator: coordinator)
+            XCTAssertTrue(iterator.storesToolCallTurnBoundary)
+            XCTAssertEqual(iterator.next(), 10)
+            XCTAssertEqual(iterator.next(), 11)
+            iterator.noteEndedOnToolCall()
+            iterator.storeCacheAfterGeneration(
+                generatedTokenIds: [10], includeGeneratedBoundary: true)
+            XCTAssertTrue(coordinator.waitForPendingDiskWrites())
+
+            let continuation = [1, 10, 11, 13]
+            guard case .hit(let matched, _, .disk, _, _, let arrays) = coordinator.fetch(
+                tokens: continuation, mediaSalt: computeCacheSalt(for: input, parameters: settings))
+            else { return XCTFail("INT8 tool-call boundary missing") }
+            XCTAssertEqual(matched, 2)
+            let stored = try XCTUnwrap(arrays)
+            var restored = model.newCache(parameters: settings)
+            XCTAssertEqual(restoreFromDiskArrays(stored, into: &restored), 2)
+            let quantized = try XCTUnwrap(restored.first as? QuantizedKVCache)
+            XCTAssertEqual(quantized.bits, 8)
+            XCTAssertEqual(quantized.groupSize, 64)
+            XCTAssertEqual(quantized.mode, .affine)
+            XCTAssertEqual(quantized.offset, 2)
+
+            let qsa = QSAKVCache()
+            var incompatible: [any KVCache] = [qsa]
+            XCTAssertEqual(restoreFromDiskArrays(stored, into: &incompatible), 0)
+            XCTAssertTrue((incompatible.first as? QSAKVCache) === qsa)
+            XCTAssertEqual(qsa.offset, 0)
+
+            let hitsBefore = try XCTUnwrap(coordinator.diskCache).hits
+            var nextTurn = try TokenIterator(
+                input: LMInput(tokens: MLXArray(continuation)), model: model,
+                parameters: settings, cacheCoordinator: coordinator)
+            XCTAssertGreaterThan(try XCTUnwrap(coordinator.diskCache).hits, hitsBefore)
+            XCTAssertEqual(nextTurn.next(), 12)
+        }
+    }
+
     func testToolCallBoundaryDropsForwardedLookahead() throws {
         let lock = lockSerializedMLXTest()
         defer { lock.unlock() }

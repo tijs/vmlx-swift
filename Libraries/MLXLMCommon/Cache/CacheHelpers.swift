@@ -123,6 +123,17 @@ func makeDiskStoreCache(
     // tens of GiB. Share the snapshot instead; the caller drops it right after.
     guard kvBits != nil || kvMode != .none else { return snapshot }
 
+    // Affine promotion exits as soon as it sees an already-quantized
+    // top-level layer. In that case the owned snapshot is the disk payload.
+    switch kvMode {
+    case .affine, .none:
+        if snapshot.contains(where: { $0 is QuantizedKVCache || $0 is QuantizedRotatingKVCache }) {
+            return snapshot
+        }
+    case .turboQuant:
+        break
+    }
+
     var diskCache = snapshot.map { $0.copy() }
     maybeQuantizeKVCache(
         cache: &diskCache,
@@ -1480,15 +1491,17 @@ private func canRestoreQKVLayer(
     into layer: any KVCache
 ) -> Bool {
     if let qkv = layer as? QuantizedKVCache {
-        return qkv.groupSize == comp.groupSize && qkv.bits == comp.bits
+        return qkv.groupSize == comp.groupSize && qkv.bits == comp.bits && qkv.mode == .affine
     }
-    if layer is KVCacheSimple { return true }
+    if layer is KVCacheSimple, !(layer is NonQuantizableKVCache), !(layer is QSAKVCache) { return true }
     if let cacheList = layer as? CacheList {
         for i in 0..<cacheList.count {
             if let qkv = cacheList[i] as? QuantizedKVCache {
-                return qkv.groupSize == comp.groupSize && qkv.bits == comp.bits
+                return qkv.groupSize == comp.groupSize && qkv.bits == comp.bits && qkv.mode == .affine
             }
-            if cacheList[i] is KVCacheSimple { return true }
+            if cacheList[i] is KVCacheSimple, !(cacheList[i] is NonQuantizableKVCache),
+                !(cacheList[i] is QSAKVCache)
+            { return true }
         }
     }
     return false
@@ -1499,12 +1512,12 @@ private func restoreQKVLayer(
     into layer: inout any KVCache
 ) -> Bool {
     if let qkv = layer as? QuantizedKVCache {
-        guard qkv.groupSize == comp.groupSize, qkv.bits == comp.bits else { return false }
+        guard qkv.groupSize == comp.groupSize, qkv.bits == comp.bits, qkv.mode == .affine else { return false }
         qkv.state = comp.stateArrays
         qkv.offset = comp.offset
         return true
     }
-    if layer is KVCacheSimple {
+    if layer is KVCacheSimple, !(layer is NonQuantizableKVCache), !(layer is QSAKVCache) {
         let qkv = QuantizedKVCache(groupSize: comp.groupSize, bits: comp.bits)
         qkv.state = comp.stateArrays
         qkv.offset = comp.offset
@@ -1514,14 +1527,16 @@ private func restoreQKVLayer(
     if let cacheList = layer as? CacheList {
         for i in 0..<cacheList.count {
             if let qkv = cacheList[i] as? QuantizedKVCache {
-                guard qkv.groupSize == comp.groupSize, qkv.bits == comp.bits else {
+                guard qkv.groupSize == comp.groupSize, qkv.bits == comp.bits, qkv.mode == .affine else {
                     return false
                 }
                 qkv.state = comp.stateArrays
                 qkv.offset = comp.offset
                 return true
             }
-            if cacheList[i] is KVCacheSimple {
+            if cacheList[i] is KVCacheSimple, !(cacheList[i] is NonQuantizableKVCache),
+                !(cacheList[i] is QSAKVCache)
+            {
                 let qkv = QuantizedKVCache(groupSize: comp.groupSize, bits: comp.bits)
                 qkv.state = comp.stateArrays
                 qkv.offset = comp.offset

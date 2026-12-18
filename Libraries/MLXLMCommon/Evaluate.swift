@@ -4744,16 +4744,26 @@ public struct TokenIterator: TokenIteratorProtocol {
         guard !isReusablePrefixWarmup,
             includeGeneratedBoundary, !generatedTokenIds.isEmpty
         else { return }
-        // The original blanket refusal was written for affine
-        // `QuantizedKVCache` (simple-KV paged blocks do not preserve
-        // quantized tuples). Hybrid qwen3_5/Ornith quantized *rotating*
-        // KV is different: rotating layers are disk-only (never paged)
-        // and TQDiskSerializer stores them as exact fp16 `.rotating`
-        // records, so storage is safe. Refuse only when simple-KV layers
-        // could be present.
-        if needsCacheQuantization {
-            let hasSimpleKV = cache.contains { $0 is KVCacheSimple || $0 is QuantizedKVCache }
-            guard !hasSimpleKV else { return }
+        // Paged blocks cannot store native affine KV tuples. Allow the
+        // typed SSD path when the live cache actually contains affine INT8.
+        // Mei can request the same codec through its legacy kvBits setting.
+        if needsCacheQuantization,
+           cache.contains(where: { $0 is KVCacheSimple || $0 is QuantizedKVCache })
+        {
+            let groupSize: Int
+            switch kvMode {
+            case .affine(8, let group): groupSize = group
+            case .none where kvBits == 8: groupSize = kvGroupSize
+            default: return
+            }
+            guard coordinator.diskCache != nil,
+                coordinator.pagedCache == nil || coordinator.isPagedIncompatible,
+                cache.contains(where: { layer in
+                    guard let quantized = layer as? QuantizedKVCache else { return false }
+                    return quantized.mode == .affine && quantized.bits == 8
+                        && quantized.groupSize == groupSize
+                })
+            else { return }
         }
         guard !containsUnprovenZayaTurboQuantDiskState(cache) else { return }
         // Aligned prefill (MiniMax-M3): a restore never reuses rows past the producing request's store boundary
