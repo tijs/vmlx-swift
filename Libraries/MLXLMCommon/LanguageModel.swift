@@ -673,4 +673,10 @@ extension LanguageModel where Self: KVCacheDimensionProvider {
 public protocol AlignedVisitPrefixModel: AnyObject {
     var alignedVisitPrefixIdentity: UUID { get }
     var alignedVisitPrefixLength: Int { get }
+    /// Optional second checkpoint. Only step-aligned, nonterminal rows are eligible.
+    var extendedVisitPrefixLimit: Int { get }
+}
+
+extension AlignedVisitPrefixModel {
+    public var extendedVisitPrefixLimit: Int { 0 }
 }

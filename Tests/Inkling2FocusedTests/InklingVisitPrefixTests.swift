@@ -65,6 +65,34 @@ final class InklingVisitPrefixTests: XCTestCase {
                 XCTAssertEqual(manager.promptSnapshotBytes, 0)
             }
 
+            let longer = key([1, 2, 3, 4, 5, 6])
+            let extended = (0..<48).map { _ in
+                let c = Inkling2VisitCache()
+                c.state = Array(repeating: MLXArray.ones([1, 1, 6, 1]), count: 6)
+                return c
+            }
+            let (initial, _) = manager.beginVisitPrefix(stored)
+            manager.storeVisitPrefix(stored, generation: initial, cache: visits)
+            let rootBytes = manager.promptSnapshotBytes
+            manager.storeVisitPrefix(longer, generation: initial, cache: extended, extending: stored)
+            XCTAssertGreaterThan(manager.promptSnapshotBytes, rootBytes)
+            let (next, _) = manager.beginVisitPrefix(stored)
+            XCTAssertNotNil(manager.visitContinuation(longer, generation: next))
+            XCTAssertNil(manager.visitContinuation(key([1, 2, 3, 4, 5, 7]), generation: next))
+            XCTAssertEqual(manager.promptSnapshotBytes, rootBytes)
+            manager.storeVisitPrefix(longer, generation: initial, cache: extended, extending: stored)
+            XCTAssertNil(manager.visitContinuation(longer, generation: next))
+            XCTAssertNotNil(manager.beginVisitPrefix(stored).1)
+            manager.clear()
+            XCTAssertEqual(manager.promptSnapshotBytes, 0)
+
+            let limited = coordinator(limit: rootBytes)
+            let (limitedTicket, _) = limited.beginVisitPrefix(stored)
+            limited.storeVisitPrefix(stored, generation: limitedTicket, cache: visits)
+            limited.storeVisitPrefix(longer, generation: limitedTicket, cache: extended, extending: stored)
+            XCTAssertNil(limited.visitContinuation(longer, generation: limitedTicket))
+            XCTAssertNotNil(limited.beginVisitPrefix(stored).1)
+
             let tiny = coordinator(limit: 1)
             let (tinyTicket, _) = tiny.beginVisitPrefix(stored)
             tiny.storeVisitPrefix(stored, generation: tinyTicket, cache: visits)

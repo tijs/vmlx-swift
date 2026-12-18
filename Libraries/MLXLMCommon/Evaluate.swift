@@ -2704,6 +2704,7 @@ public struct TokenIterator: TokenIteratorProtocol {
 
         // Prefill: either full input (cache miss) or remaining tokens (cache hit).
         var visitCapture: (CacheCoordinator.VisitPrefixKey, UInt64, LMInput, LMInput)?
+        var visitExtension: (CacheCoordinator.VisitPrefixKey, CacheCoordinator.VisitPrefixKey, UInt64, LMInput, LMInput)?
         var restoredVisitPrefix = false
 #if canImport(Darwin)
         let spillPrefix = usesActiveSpill && input.cachePromptIntent == .generation
@@ -2749,6 +2750,19 @@ public struct TokenIterator: TokenIteratorProtocol {
                     restoredVisitPrefix = true
                 } else {
                     visitCapture = (key, generation, head, split.tail)
+                }
+                let end = Swift.min(visitModel.extendedVisitPrefixLimit, promptTokenCount - 1) / step * step
+                if end > length,
+                   let extra = boundarySplit(of: split.tail, at: end, inputStart: length),
+                   let middle = extra.head {
+                    let longer = CacheCoordinator.VisitPrefixKey(
+                        tokens: Array(promptTokenIds.prefix(end)), step: step, salt: key.salt, model: key.model)
+                    if entry != nil, let saved = visitCoordinator.visitContinuation(longer, generation: generation) {
+                        self.cache = makePromptBoundaryCacheSnapshot(from: saved.cache)
+                        inputForPrepare = extra.tail
+                    } else {
+                        visitExtension = (key, longer, generation, middle, extra.tail)
+                    }
                 }
             } else {
                 _ = visitCoordinator.beginVisitPrefix(nil)
@@ -2895,7 +2909,18 @@ public struct TokenIterator: TokenIteratorProtocol {
                             try prepareBoundaryHead(head, windowSize: key.step)
                             try Task.checkCancellation()
                             visitCoordinator.storeVisitPrefix(key, generation: generation, cache: self.cache)
-                            try prepareRemainder(input: tail, windowSize: key.step,
+                            if visitExtension == nil {
+                                try prepareRemainder(input: tail, windowSize: key.step,
+                                                     promptTokensForProcessor: input.text.tokens)
+                                return
+                            }
+                        }
+                        if let (root, longer, generation, middle, tail) = visitExtension, let visitCoordinator {
+                            try prepareBoundaryHead(middle, windowSize: longer.step)
+                            try Task.checkCancellation()
+                            visitCoordinator.storeVisitPrefix(longer, generation: generation, cache: self.cache,
+                                                              extending: root)
+                            try prepareRemainder(input: tail, windowSize: longer.step,
                                                  promptTokensForProcessor: input.text.tokens)
                         } else if restoredVisitPrefix {
                             try prepareRemainder(input: inputForPrepare, windowSize: effectiveParameters.prefillStepSize,
