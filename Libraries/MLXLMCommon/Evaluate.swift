@@ -4698,11 +4698,19 @@ public struct TokenIterator: TokenIteratorProtocol {
         guard !isReusablePrefixWarmup,
             includeGeneratedBoundary, !generatedTokenIds.isEmpty
         else { return }
-        let skipsPostAnswerForLegacyKVBits: Bool = {
-            if kvMode == .none, kvBits != nil { return true }
-            return false
-        }()
-        guard !skipsPostAnswerForLegacyKVBits else { return }
+        let usesLegacyKVBits = kvMode == .none && kvBits != nil
+        if usesLegacyKVBits {
+            // Persist only native affine INT8 tuples already produced by the live decode.
+            // Paged blocks cannot store these tuples.
+            guard kvBits == 8, coordinator.diskCache != nil,
+                coordinator.pagedCache == nil || coordinator.isPagedIncompatible,
+                cache.contains(where: { layer in
+                    guard let quantized = layer as? QuantizedKVCache else { return false }
+                    return quantized.mode == .affine && quantized.bits == 8
+                        && quantized.groupSize == kvGroupSize
+                })
+            else { return }
+        }
         guard !containsUnprovenZayaTurboQuantDiskState(cache) else { return }
         // Aligned prefill (MiniMax-M3): a restore never reuses rows past the producing request's store boundary
         // (`AlignedPrefill.alignRestoredPrefix`: decoded rows and the final piece are not what a cold prefill makes), so
@@ -4763,7 +4771,8 @@ public struct TokenIterator: TokenIteratorProtocol {
         let pagedOnlyToolCallBoundary =
             endedOnToolCall && !storesToolCallTurnBoundary && storesPagedToolCallTurnBoundary
         store(
-            tokens: generatedBoundaryTokens, cache: cache, kvBits: kvBits, kvMode: kvMode,
+            tokens: generatedBoundaryTokens, cache: cache,
+            kvBits: usesLegacyKVBits ? nil : kvBits, kvMode: kvMode,
             isPostAnswer: true, ownsSnapshot: ownsCache, pagedOnly: pagedOnlyToolCallBoundary)
     }
 
