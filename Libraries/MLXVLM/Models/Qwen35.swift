@@ -2557,98 +2557,10 @@ enum Qwen35Language {
             if let scope = DFlash2TreeScope.current, let cache, x.dim(0) == 1 {
                 return treeAttention(x, cache: cache, scope: scope)
             }
-            let B = x.dim(0)
-            let L = x.dim(1)
-
-            // Verify-tile (workplan W2a): at verify width (1 < L < tile,
-            // B == 1) each projection re-streams its full weight per row
-            // through the qmv kernel; zero-padding M to the tile streams it
-            // once. The pad is sliced off before q/k norms, RoPE, and the
-            // KV cache write, so the cache only ever sees the real rows.
-            // Off unless VMLX_MTP_VERIFY_TILE is set.
-            let qProjOutput: MLXArray
-            var keys: MLXArray
-            var values: MLXArray
-            if let group = hadamardQKVGroup {
-                let parts = group(x)
-                qProjOutput = parts[0]
-                keys = parts[1]
-                values = parts[2]
-            } else if L > 1,
-                !FlashVerificationScope.usesRowExactVerification(inputShape: x.shape, site: "attn"),
-                let (fk, fv) = LaneQMM.fusedDual(x, first: kProj, second: vProj)
-            {
-                qProjOutput = Qwen4ExpVerifyTile.padded(
-                    x, family: Qwen4ExpVerifyTile.Family.qwen35
-                ) { qwen4ExpProjection(qProj, $0) }
-                keys = fk
-                values = fv
-            } else {
-                qProjOutput = Qwen4ExpVerifyTile.padded(
-                    x, family: Qwen4ExpVerifyTile.Family.qwen35
-                ) { qwen4ExpProjection(qProj, $0) }
-                keys = Qwen4ExpVerifyTile.padded(
-                    x, family: Qwen4ExpVerifyTile.Family.qwen35
-                ) { qwen4ExpProjection(kProj, $0) }
-                values = Qwen4ExpVerifyTile.padded(
-                    x, family: Qwen4ExpVerifyTile.Family.qwen35
-                ) { qwen4ExpProjection(vProj, $0) }
-            }
-            let qSplit = qProjOutput.reshaped(B, L, numAttentionHeads, -1).split(parts: 2, axis: -1)
-            var queries = qSplit[0]
-            let gate = qSplit[1].reshaped(B, L, -1)
-
+            let B = x.dim(0), L = x.dim(1)
+            let (queries, keys, values, gate, kvSeqLen, fullBufferCache) =
+                project(x, cache: cache, positionIds: positionIds)
             let captureLayer = Qwen4ExpRowExactCapture.currentLayer
-            Qwen4ExpRowExactCapture.part(captureLayer, "attn.q_proj", qProjOutput)
-            Qwen4ExpRowExactCapture.part(captureLayer, "attn.k_proj", keys)
-            Qwen4ExpRowExactCapture.part(captureLayer, "attn.v_proj", values)
-            queries = qNorm(queries).transposed(0, 2, 1, 3)
-            keys = kNorm(keys.reshaped(B, L, numKeyValueHeads, -1)).transposed(0, 2, 1, 3)
-            values = values.reshaped(B, L, numKeyValueHeads, -1).transposed(0, 2, 1, 3)
-
-            var kvSeqLen = keys.dim(-2)
-            var positionIds = positionIds
-
-            // A Compilable cache (compiled decode) returns the FULL static
-            // buffer from `update` and its `makeMask` already covers it, so
-            // the kvSeqLen mask slice must not run — and reading `.offset`
-            // (Int) is an illegal `.item()` inside the compile trace.
-            let fullBufferCache =
-                !(cache is BatchKVCache)
-                && graphOffsetArray(for: cache) != nil
-
-            if positionIds == nil {
-                // Build position IDs from cache offset. For batched decode with
-                // BatchKVCache, use per-sequence offsets for correct positional encoding.
-                if let batchCache = cache as? BatchKVCache {
-                    let offsets = batchCache.offsetArray  // [B]
-                    kvSeqLen += batchCache.offset + 1
-                    // For L=1 decode: each sequence's position is its offset
-                    // Shape: [3, B, 1] — 3 for the 3D rope dimensions
-                    let base = offsets.reshaped(1, B, 1)
-                    positionIds = tiled(base, repetitions: [3, 1, L])
-                } else if fullBufferCache, let graphOffset = graphOffsetArray(for: cache) {
-                    var base =
-                        graphOffset.reshaped([]).asType(.int32)
-                        + MLXArray(0 ..< L).asType(.int32)
-                    base = tiled(base[.newAxis, 0...], repetitions: [B, 1])
-                    positionIds = tiled(base[.newAxis, 0..., 0...], repetitions: [3, 1, 1])
-                } else {
-                    let offset = cache?.offset ?? 0
-                    kvSeqLen += offset + 1
-                    var base = MLXArray(stride(from: offset, to: offset + L, by: 1)).asType(.int32)
-                    base = tiled(base[.newAxis, 0...], repetitions: [B, 1])
-                    positionIds = base[.newAxis, 0..., 0...]
-                    positionIds = tiled(positionIds!, repetitions: [3, 1, 1])
-                }
-            } else if let cache, !fullBufferCache {
-                kvSeqLen += cache.offset + 1
-            }
-
-            let (cosValues, sinValues) = rotaryEmbedding(x: values, positionIds: positionIds!)
-            (queries, keys) = applyMultimodalRotaryPosEmb(
-                q: queries, k: keys, cos: cosValues, sin: sinValues)
-
             let attentionMask: MLXFast.ScaledDotProductAttentionMaskMode
             if let batchCache = cache as? BatchKVCache {
                 if L == 1, BatchKVCache.zeroCopyDecodeEnabled, batchCache.supportsZeroCopyDecode {
@@ -2749,6 +2661,123 @@ enum Qwen35Language {
                 compiledSigmoidMultiply(output, gate),
                 family: Qwen4ExpVerifyTile.Family.qwen35
             ) { qwen4ExpProjection(oProj, $0) }
+        }
+
+#if canImport(Darwin)
+        func spillForward(
+            _ x: MLXArray, cache: ActiveKVCausalAttention, positionIds: MLXArray?
+        ) throws -> MLXArray {
+            let (queries, keys, values, gate, _, _) = project(x, cache: cache, positionIds: positionIds)
+            let half = JangHadamardAttention.useFloat16
+                && (hadamardQKVGroup != nil || JangHadamardAttention.applies(query: qProj, key: kProj, value: vProj))
+            let dtype: DType = half ? .float16 : queries.dtype
+            let attended = try cache.attention(
+                queries: queries.asType(dtype), keys: half ? keys.asType(dtype) : keys,
+                values: half ? values.asType(dtype) : values, scale: scale)
+            let output = attended.asType(queries.dtype).transposed(0, 2, 1, 3)
+                .reshaped(x.dim(0), x.dim(1), -1)
+            return Qwen4ExpVerifyTile.padded(
+                compiledSigmoidMultiply(output, gate), family: Qwen4ExpVerifyTile.Family.qwen35
+            ) { qwen4ExpProjection(oProj, $0) }
+        }
+#endif
+
+        private func project(
+            _ x: MLXArray, cache: KVCache?, positionIds providedPositionIds: MLXArray?
+        ) -> (MLXArray, MLXArray, MLXArray, MLXArray, Int, Bool) {
+            let B = x.dim(0)
+            let L = x.dim(1)
+
+            // Verify-tile (workplan W2a): at verify width (1 < L < tile,
+            // B == 1) each projection re-streams its full weight per row
+            // through the qmv kernel; zero-padding M to the tile streams it
+            // once. The pad is sliced off before q/k norms, RoPE, and the
+            // KV cache write, so the cache only ever sees the real rows.
+            // Off unless VMLX_MTP_VERIFY_TILE is set.
+            let qProjOutput: MLXArray
+            var keys: MLXArray
+            var values: MLXArray
+            if let group = hadamardQKVGroup {
+                let parts = group(x)
+                qProjOutput = parts[0]
+                keys = parts[1]
+                values = parts[2]
+            } else if L > 1,
+                !FlashVerificationScope.usesRowExactVerification(inputShape: x.shape, site: "attn"),
+                let (fk, fv) = LaneQMM.fusedDual(x, first: kProj, second: vProj)
+            {
+                qProjOutput = Qwen4ExpVerifyTile.padded(
+                    x, family: Qwen4ExpVerifyTile.Family.qwen35
+                ) { qwen4ExpProjection(qProj, $0) }
+                keys = fk
+                values = fv
+            } else {
+                qProjOutput = Qwen4ExpVerifyTile.padded(
+                    x, family: Qwen4ExpVerifyTile.Family.qwen35
+                ) { qwen4ExpProjection(qProj, $0) }
+                keys = Qwen4ExpVerifyTile.padded(
+                    x, family: Qwen4ExpVerifyTile.Family.qwen35
+                ) { qwen4ExpProjection(kProj, $0) }
+                values = Qwen4ExpVerifyTile.padded(
+                    x, family: Qwen4ExpVerifyTile.Family.qwen35
+                ) { qwen4ExpProjection(vProj, $0) }
+            }
+            let qSplit = qProjOutput.reshaped(B, L, numAttentionHeads, -1).split(parts: 2, axis: -1)
+            var queries = qSplit[0]
+            let gate = qSplit[1].reshaped(B, L, -1)
+
+            let captureLayer = Qwen4ExpRowExactCapture.currentLayer
+            Qwen4ExpRowExactCapture.part(captureLayer, "attn.q_proj", qProjOutput)
+            Qwen4ExpRowExactCapture.part(captureLayer, "attn.k_proj", keys)
+            Qwen4ExpRowExactCapture.part(captureLayer, "attn.v_proj", values)
+            queries = qNorm(queries).transposed(0, 2, 1, 3)
+            keys = kNorm(keys.reshaped(B, L, numKeyValueHeads, -1)).transposed(0, 2, 1, 3)
+            values = values.reshaped(B, L, numKeyValueHeads, -1).transposed(0, 2, 1, 3)
+
+            var kvSeqLen = keys.dim(-2)
+            var positionIds = providedPositionIds
+
+            // A Compilable cache (compiled decode) returns the FULL static
+            // buffer from `update` and its `makeMask` already covers it, so
+            // the kvSeqLen mask slice must not run — and reading `.offset`
+            // (Int) is an illegal `.item()` inside the compile trace.
+            let fullBufferCache =
+                !(cache is BatchKVCache)
+                && graphOffsetArray(for: cache) != nil
+
+            if positionIds == nil {
+                // Build position IDs from cache offset. For batched decode with
+                // BatchKVCache, use per-sequence offsets for correct positional encoding.
+                if let batchCache = cache as? BatchKVCache {
+                    let offsets = batchCache.offsetArray  // [B]
+                    kvSeqLen += batchCache.offset + 1
+                    // For L=1 decode: each sequence's position is its offset
+                    // Shape: [3, B, 1] — 3 for the 3D rope dimensions
+                    let base = offsets.reshaped(1, B, 1)
+                    positionIds = tiled(base, repetitions: [3, 1, L])
+                } else if fullBufferCache, let graphOffset = graphOffsetArray(for: cache) {
+                    var base =
+                        graphOffset.reshaped([]).asType(.int32)
+                        + MLXArray(0 ..< L).asType(.int32)
+                    base = tiled(base[.newAxis, 0...], repetitions: [B, 1])
+                    positionIds = tiled(base[.newAxis, 0..., 0...], repetitions: [3, 1, 1])
+                } else {
+                    let offset = cache?.offset ?? 0
+                    kvSeqLen += offset + 1
+                    var base = MLXArray(stride(from: offset, to: offset + L, by: 1)).asType(.int32)
+                    base = tiled(base[.newAxis, 0...], repetitions: [B, 1])
+                    positionIds = base[.newAxis, 0..., 0...]
+                    positionIds = tiled(positionIds!, repetitions: [3, 1, 1])
+                }
+            } else if let cache, !fullBufferCache {
+                kvSeqLen += cache.offset + 1
+            }
+
+            let (cosValues, sinValues) = rotaryEmbedding(x: values, positionIds: positionIds!)
+            (queries, keys) = applyMultimodalRotaryPosEmb(
+                q: queries, k: keys, cos: cosValues, sin: sinValues)
+
+            return (queries, keys, values, gate, kvSeqLen, fullBufferCache)
         }
 
         /// Cache-only K/V update for `nativeMTPPrime` final layer: skips `q_proj`, SDPA, sigmoid
@@ -5559,6 +5588,23 @@ enum Qwen35Language {
                 r = selfAttn!(
                     normed, mask: attentionMask, cache: cache, positionIds: positionIds, decisionStateTokenCount: decisionStateTokenCount)
             }
+            return feedForward(x, mixer: r)
+        }
+
+#if canImport(Darwin)
+        func spillForward(
+            _ x: MLXArray, ssmMask: MLXArray?, cache: KVCache, positionIds: MLXArray?
+        ) throws -> MLXArray {
+            guard let spillCache = cache as? ActiveKVCausalAttention, let selfAttn else {
+                return self(x, attentionMask: nil, ssmMask: ssmMask, cache: cache, positionIds: positionIds)
+            }
+            Qwen4ExpRowExactCapture.currentLayer = layerIndex
+            let r = try selfAttn.spillForward(inputLayerNorm(x), cache: spillCache, positionIds: positionIds)
+            return feedForward(x, mixer: r)
+        }
+#endif
+
+        private func feedForward(_ x: MLXArray, mixer r: MLXArray) -> MLXArray {
             Qwen4ExpRowExactCapture.part(layerIndex, "mixer_out", r)
 
             let h = x + r
@@ -5834,6 +5880,22 @@ enum Qwen35Language {
 
             return hiddenStates
         }
+
+#if canImport(Darwin)
+        func spillForward(
+            _ inputs: MLXArray, inputsEmbeds: MLXArray?, cache: [KVCache],
+            positionIds: MLXArray?
+        ) throws -> MLXArray {
+            var hiddenStates = inputsEmbeds ?? embedTokens(inputs)
+            let ssmMask = createSSMMask(h: hiddenStates, cache: cache[ssmIdx] as? MambaCache)
+            for (index, layer) in layers.enumerated() {
+                try Task.checkCancellation()
+                hiddenStates = try layer.spillForward(
+                    hiddenStates, ssmMask: ssmMask, cache: cache[index], positionIds: positionIds)
+            }
+            return norm(hiddenStates)
+        }
+#endif
 
         /// Forward with optional per-block hidden-state capture. Mirrors
         /// the Qwen35 LLM-path conformance — empty `captureLayerIDs`
@@ -6253,6 +6315,25 @@ enum Qwen35Language {
 
             return LMOutput(logits: out)
         }
+
+#if canImport(Darwin)
+        func spillForward(
+            _ inputs: MLXArray, inputsEmbeds: MLXArray? = nil, cache: [KVCache],
+            positionIds: MLXArray? = nil, lastRowLogits: Bool
+        ) throws -> LMOutput {
+            // Without a media delta, attention can derive its positions
+            // directly from each layer's offset, including restored prefixes.
+            let positions = positionIds ?? (ropeDeltas == nil ? nil : resolvedPositionIds(
+                inputs: inputs, cache: cache, mask: nil, providedPositionIds: nil,
+                imageGridTHW: nil, videoGridTHW: nil, resetForMedia: false))
+            var hidden = try model.spillForward(
+                inputs, inputsEmbeds: inputsEmbeds, cache: cache, positionIds: positions)
+            if lastRowLogits, hidden.dim(1) > 1 {
+                hidden = hidden[0..., (hidden.dim(1) - 1)..., 0...]
+            }
+            return LMOutput(logits: headLogits(hidden))
+        }
+#endif
 
         /// Text-only `(MLXArray, [KVCache]?) -> MLXArray` forward used by
         /// SpecDec — bypasses the vision RoPE-index bookkeeping and
@@ -6831,6 +6912,46 @@ public class Qwen35: Module, VLMModel, HiddenStateCaptureModel, TokenEmbedderMod
         let typedCache = castCache(cache)
 
         let prefillStepSize = windowSize ?? 512
+#if canImport(Darwin)
+        if cache.contains(where: { $0 is ActiveKVCausalAttention }) {
+            guard input.text.mask.map({ all($0 .!= 0).item(Bool.self) }) != false,
+                prefillStepSize > 0
+            else {
+                throw GenerationFailure(
+                    stage: .preparation, cause: "Qwen SSD KV requires an unpadded single sequence")
+            }
+            var positions: MLXArray?
+            if let inputEmbeddings {
+                guard let resolved = languageModel.resolvedPositionIds(
+                    inputs: inputIds, cache: typedCache, mask: input.text.mask,
+                    providedPositionIds: nil, imageGridTHW: imageFrames, videoGridTHW: videoFrames,
+                    resetForMedia: true)
+                else {
+                    throw GenerationFailure(
+                        stage: .preparation, cause: "Unable to resolve media positions for SSD KV")
+                }
+                positions = resolved
+                MLX.eval(inputEmbeddings, resolved)
+            }
+            var offset = 0
+            let count = inputIds.dim(1)
+            while offset + prefillStepSize < count {
+                let end = offset + prefillStepSize
+                _ = try languageModel.spillForward(
+                    inputIds[0..., offset..<end],
+                    inputsEmbeds: inputEmbeddings?[0..., offset..<end, 0...], cache: cache,
+                    positionIds: positions?[0..., 0..., offset..<end], lastRowLogits: true)
+                MLX.eval(cache)
+                PrefillProgressReporter.reportCompletedUnits(end)
+                offset = end
+                MLX.Memory.clearCache()
+            }
+            return .logits(try languageModel.spillForward(
+                inputIds[0..., offset...],
+                inputsEmbeds: inputEmbeddings?[0..., offset..., 0...], cache: cache,
+                positionIds: positions?[0..., 0..., offset...], lastRowLogits: offset > 0))
+        }
+#endif
         let promptTokenCount = inputIds.dim(1)
         var prefillChunker = prefillStepSize > 0
             ? AdaptivePrefillChunker(requestedStep: prefillStepSize, cache: cache)
@@ -6981,6 +7102,17 @@ public class Qwen35: Module, VLMModel, HiddenStateCaptureModel, TokenEmbedderMod
         )
         return result.logits
     }
+
+#if canImport(Darwin)
+    public func generationForward(
+        _ input: LMInput.Text, cache: [KVCache]?, state: LMOutput.State?
+    ) throws -> LMOutput {
+        guard let cache, cache.contains(where: { $0 is ActiveKVCausalAttention }) else {
+            return self(input, cache: cache, state: state)
+        }
+        return try languageModel.spillForward(input.tokens, cache: cache, lastRowLogits: false)
+    }
+#endif
 
     // MARK: - SpecDec conformance (iter 17)
 
@@ -8119,3 +8251,45 @@ extension Qwen35: DFlash2MediaPrefillModel {
 extension Qwen35: ToolCallTurnStopTokenModel {
     public var toolCallTurnStopTokenIds: Set<Int> { [248_046, 151_645] }
 }
+
+#if canImport(Darwin)
+extension Qwen35: ActiveKVSpillModel {
+    public var supportsActiveKVSpillMedia: Bool { visionModel != nil }
+
+    public var activeKVSpillGeometry: ActiveKVSpillGeometry? {
+        let config = languageModel.textConfig
+        let layers = languageModel.model.layers
+        let fullAttention = layers.filter { !$0.isLinear }.count
+        let recurrent = layers.count - fullAttention
+        let headDimension = config.headDim ?? config.hiddenSize / config.attentionHeads
+        let recurrentState = config.linearNumValueHeads * config.linearKeyHeadDim * config.linearValueHeadDim
+        let convolutionWidth = 2 * config.linearNumKeyHeads * config.linearKeyHeadDim
+            + config.linearNumValueHeads * config.linearValueHeadDim
+        // Media prepare materializes the prompt embeddings and scatters the
+        // two media kinds before chunking. Charge the full prompt, including
+        // the scatter indices and the three position axes, for vision bundles.
+        let mediaBytesPerToken = supportsActiveKVSpillMedia
+            ? (5 * config.hiddenSize + 3) * MemoryLayout<Float>.size : 0
+        return ActiveKVSpillGeometry.causal(
+            layers: fullAttention, queryHeads: config.attentionHeads, kvHeads: config.kvHeads,
+            headDimension: headDimension,
+            companionBytes: recurrent * (recurrentState + convolutionWidth * config.linearConvKernelDim) * 4,
+            residentBytesPerToken: mediaBytesPerToken)
+    }
+
+    public func newSpillCache(
+        parameters: GenerateParameters?, directory: URL, pageTokens: Int, byteLimit: Int
+    ) throws -> [KVCache] {
+        let layers = languageModel.model.layers
+        let fullAttention = layers.filter { !$0.isLinear }.count
+        guard fullAttention > 0, pageTokens > 0, byteLimit >= fullAttention else {
+            throw GenerationFailure(stage: .preparation, cause: "Invalid Qwen SSD KV allowance")
+        }
+        return layers.map { layer -> KVCache in
+            if layer.isLinear { return MambaCache() }
+            return ActiveKVCausalAttention(history: ActiveKVSpillHistory(
+                directory: directory, pageTokens: pageTokens, byteLimit: byteLimit / fullAttention))
+        }
+    }
+}
+#endif

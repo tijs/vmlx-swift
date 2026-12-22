@@ -888,6 +888,10 @@ let package = Package(
             dependencies: ["MLX", "MLXLMCommon", "MLXLLM", "MLXVLM", "VMLXJinja", "VMLX"],
             path: "Tests/MLXLMCommonFocusedTests",
             sources: [
+                "ActiveKVCausalAttentionTests.swift",
+                "ActiveKVSpillFileTests.swift",
+                "KVTileSoftmaxTests.swift",
+                "InklingSpilledAttentionTests.swift",
                 "MultiRowDecodeAttentionTests.swift",
                 "FastGPUSamplerFocusedTests.swift",
                 "ProposalHeadStampTests.swift",

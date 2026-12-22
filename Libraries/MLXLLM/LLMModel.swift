@@ -82,8 +82,8 @@ extension LLMModel {
                 let chunkTokens = flatTokens[..<currentStep][.newAxis, 0...]
                 let chunkMask = flatMask.map { $0[..<currentStep] }
                 let chunkText = LMInput.Text(tokens: chunkTokens, mask: chunkMask)
-                _ = PrefillLastRowLogitsScope.$isActive.withValue(true) {
-                    self(chunkText, cache: cache.isEmpty ? nil : cache, state: nil)
+                _ = try PrefillLastRowLogitsScope.$isActive.withValue(true) {
+                    try generationForward(chunkText, cache: cache.isEmpty ? nil : cache, state: nil)
                 }
                 try error.check()
                 MLX.eval(cache)

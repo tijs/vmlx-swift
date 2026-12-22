@@ -4,3 +4,4 @@
 #include "mlx/c/fast.h"
 #include "mlx/c/inkling_verify_attention.h"
 #include "mlx/c/q8_kv_append.h"
+#include "vmlx_inkling_metal.h"

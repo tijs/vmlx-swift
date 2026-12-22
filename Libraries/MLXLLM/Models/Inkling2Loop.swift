@@ -702,7 +702,7 @@ final class Inkling2Attention: Module {
     func attend(
         q qIn: MLXArray, k: MLXArray, v: MLXArray, r rIn: MLXArray, sinks: MLXArray,
         kv: (any KVCache)?
-    ) -> MLXArray {
+    ) throws -> MLXArray {
         let (B, T) = (qIn.dim(0), qIn.dim(2))
         var q = qIn
         var r = rIn
@@ -718,6 +718,17 @@ final class Inkling2Attention: Module {
             r = (r.asType(f32) * tau).asType(r.dtype)
         }
 
+#if canImport(Darwin)
+        if let visit = kv as? Inkling2VisitCache, let history = visit.spillHistory {
+            let out = try inklingSpilledAttention(
+                queries: q, keys: k, values: v, relative: r,
+                projection: relLogits.proj.asType(r.dtype),
+                sinks: sinks.transposed(0, 2, 1).expandedDimensions(axis: -1),
+                history: history, extent: relExtent)
+            visit.offset = history.count
+            return out.transposed(0, 2, 1, 3).reshaped([B, T, nq * hd])
+        }
+#endif
         var keys = k
         var values = v
         if let kv {
@@ -1133,9 +1144,9 @@ final class Inkling2Router: Module {
 
     /// scores = sigmoid(x @ W^T); SELECTION by top-k of scores + bias; weights = the selected
     /// RAW scores / (sum + 1e-20) * route_scale. fp32.
-    func callAsFunction(_ flat: MLXArray) -> (MLXArray, MLXArray) {
+    func callAsFunction(_ flat: MLXArray, reference: Bool = false) -> (MLXArray, MLXArray) {
         let logits = MLX.matmul(flat.asType(f32), weight.asType(f32).T)
-        if inklingUseKernels, weight.dim(0) <= 256, topK <= 16 {
+        if !reference, inklingUseKernels, weight.dim(0) <= 256, topK <= 16 {
             let rows = flat.dim(0)
             let tg = min(256, max(32, weight.dim(0)))
             let out = Inkling2Kernels.routerSelect(
@@ -1188,10 +1199,10 @@ final class Inkling2MoE: Module {
         }
     }
 
-    func callAsFunction(_ x: MLXArray) -> MLXArray {
+    func callAsFunction(_ x: MLXArray, reference: Bool = false) -> MLXArray {
         let (B, T, H) = (x.dim(0), x.dim(1), x.dim(2))
         let flat = x.reshaped([-1, H])
-        let (inds, w) = gate(flat)
+        let (inds, w) = gate(flat, reference: reference)
         if let janghExperts {
             // Reference: (expert_out * weight_fp32) summed in fp32, cast to the input dtype.
             return janghExperts.callRouted(flat, indices: inds.asType(.uint32), scores: w)
@@ -1417,7 +1428,7 @@ final class Inkling2DecoderLayer: Module {
     func callAsFunction(
         _ h: MLXArray, stack: MLXArray?, kv: (any KVCache)?, conv: MambaCache?,
         messages: MLXArray?, ones: MLXArray, recorder: Inkling2ConvRecorder? = nil
-    ) -> (MLXArray, MLXArray?) {
+    ) throws -> (MLXArray, MLXArray?) {
         let dtype = h.dtype
         let T = h.dim(1)
         let c = convKV
@@ -1471,7 +1482,7 @@ final class Inkling2DecoderLayer: Module {
                 qInputLN!(qh).asType(dtype), keyInput: kInputLN!(kh).asType(dtype),
                 valueInput: vInputLN!(vh).asType(dtype), packed: packed, ones: ones)
         }
-        let merged = selfAttn.attend(
+        let merged = try selfAttn.attend(
             q: pre[0], k: pre[1], v: pre[2], r: pre[3], sinks: pre[5], kv: kv)
 
         // residual = a (block boundary) or h + a, fp32, fused with the post-attention conv.
@@ -1491,7 +1502,7 @@ final class Inkling2DecoderLayer: Module {
                     states, residual, norms: [postAttnLN], dtype: dtype, ones: ones, box: mlpNormBox
                 )[.ellipsis, 0, 0...]
         }
-        m = mlp(m)
+        m = mlp(m, reference: T == 1 && (kv as? Inkling2VisitCache)?.usesReferenceDecodeRouting == true)
         let (out, newMLP) = postMLPConv.residual(
             m, packed: packed, offset: 2 * c + hidden, res: residual, mode: 2, outDType: dtype)
         if let recorder, let conv {
@@ -1594,6 +1605,15 @@ public final class Inkling2LoopModelInner: Module {
         _ ids: MLXArray, cache: [KVCache]?, capture: Inkling2Capture?,
         recorder: Inkling2ConvRecorder?, embeddings: MLXArray? = nil
     ) -> MLXArray {
+        // Resident-only entry point. All fallible file operations use generationForward.
+        precondition(cache?.contains { ($0 as? Inkling2VisitCache)?.usesActiveKVSpill == true } != true)
+        return try! forwardChecked(ids, cache: cache, capture: capture, recorder: recorder, embeddings: embeddings)
+    }
+
+    func forwardChecked(
+        _ ids: MLXArray, cache: [KVCache]?, capture: Inkling2Capture?,
+        recorder: Inkling2ConvRecorder?, embeddings: MLXArray? = nil
+    ) throws -> MLXArray {
         // `embeddings`: the prompt's input rows when they are not plain token embeddings (image
         // features spliced in); `ids` still gives the shape.
         var h = embeddings ?? embed(ids)
@@ -1612,11 +1632,13 @@ public final class Inkling2LoopModelInner: Module {
         }
 
         var stack: MLXArray? = nil
-        let fastDecode =
+        // The fused paths write upstream resident KV directly.
+        let visitCache = cache?.first is Inkling2VisitCache
+        let fastDecode = !visitCache &&
             inklingUseKernels && cache != nil && ids.dim(0) == 1 && ids.dim(1) == 1
             && !Inkling2Runtime.forceGeneralDecode && decodeSupported && recorder == nil
         // Short multi-row calls (speculative verify, small chunks) take the fused multi-row path.
-        let multiRow =
+        let multiRow = !visitCache &&
             inklingUseKernels && cache != nil && ids.dim(0) == 1 && ids.dim(1) > 1
             && ids.dim(1) <= 16 && !Inkling2Runtime.forceGeneralDecode
             && decodeSupported
@@ -1632,7 +1654,7 @@ public final class Inkling2LoopModelInner: Module {
         let asyncEvalStride = Int(ProcessInfo.processInfo.environment["VMLX_INKLING_ASYNC_EVAL_STRIDE"] ?? "") ?? 4
         let totalVisits = args.numHiddenLayers + max(0, args.loopPasses - 1) * args.numLoopLayers
         var visitCounter = 0
-        func run(_ ids: Range<Int>, pass: Int, messages: MLXArray?) {
+        func run(_ ids: Range<Int>, pass: Int, messages: MLXArray?) throws {
             for (j, i) in ids.enumerated() {
                 if let capture, capture.ids.contains(visit(i, pass)) {
                     capture.values[visit(i, pass)] = h
@@ -1643,7 +1665,7 @@ public final class Inkling2LoopModelInner: Module {
                         loopIndex: j, ones: ones, recorder: recorder, matchDecode: matchDecode)
                 } else if let recorder {
                     let msgs = messages.map { $0[0..., 0..., (4 * j) ..< (4 * j + 4), 0...] }
-                    (h, stack) = layers[i](
+                    (h, stack) = try layers[i](
                         h, stack: stack, kv: kv(i, pass), conv: conv(i, pass), messages: msgs,
                         ones: ones, recorder: recorder)
                 } else if fastDecode {
@@ -1652,7 +1674,7 @@ public final class Inkling2LoopModelInner: Module {
                         loopIndex: j, ones: ones, scalars: scalars)
                 } else {
                     let msgs = messages.map { $0[0..., 0..., (4 * j) ..< (4 * j + 4), 0...] }
-                    (h, stack) = layers[i](
+                    (h, stack) = try layers[i](
                         h, stack: stack, kv: kv(i, pass), conv: conv(i, pass), messages: msgs,
                         ones: ones)
                 }
@@ -1682,13 +1704,13 @@ public final class Inkling2LoopModelInner: Module {
         }()
         let refPass = min(max(0, loopCD.referencePass), max(0, args.loopPasses - 2))
         if args.loopPasses <= 1 {
-            run(0 ..< args.numHiddenLayers, pass: 0, messages: nil)
+            try run(0 ..< args.numHiddenLayers, pass: 0, messages: nil)
         } else {
-            run(0 ..< s0, pass: 0, messages: nil)
+            try run(0 ..< s0, pass: 0, messages: nil)
             let preH = h
             let preStack = stack
             let nPre = preStack?.dim(2) ?? 0
-            run(s0 ..< s1, pass: 0, messages: nil)
+            try run(s0 ..< s1, pass: 0, messages: nil)
             var refH: MLXArray? = (applyLoopCD != nil && refPass == 0) ? h : nil
             var refStack: MLXArray? =
                 (applyLoopCD != nil && loopCD.contrastBlockStack && refPass == 0) ? stack : nil
@@ -1702,7 +1724,7 @@ public final class Inkling2LoopModelInner: Module {
                 let messages = messageInput!(prev, h, ones: ones)
                 h = preH
                 stack = preStack
-                run(s0 ..< s1, pass: p, messages: messages)
+                try run(s0 ..< s1, pass: p, messages: messages)
                 if applyLoopCD != nil && p == refPass {
                     refH = h
                     if loopCD.contrastBlockStack {
@@ -1718,7 +1740,7 @@ public final class Inkling2LoopModelInner: Module {
                         final: curStack, reference: refStack, strength: strength)
                 }
             }
-            run(s1 ..< args.numHiddenLayers, pass: 0, messages: nil)
+            try run(s1 ..< args.numHiddenLayers, pass: 0, messages: nil)
         }
         h = finalInput(stack, h, ones: ones)[.ellipsis, 0, 0...]
         let out = norm(h).asType(dtype)
@@ -1769,6 +1791,17 @@ public final class Inkling2ConvRecorder: @unchecked Sendable {
 
 public final class Inkling2LoopModel: Module, LLMModel, ModalityBearing {
     public let vocabularySize: Int
+#if canImport(Darwin)
+    private static let spillColdPageOverride = ProcessInfo.processInfo.environment[
+        "VMLX_INKLING_SPILL_COLD_PAGES"].map { max(0, Int($0) ?? 0) }
+    public private(set) var activeKVSpillColdPageBudget = spillColdPageOverride ?? 0
+
+    /// Set the server's fallback before requesting spill geometry or creating caches.
+    /// A process with an explicit override keeps that value, including zero.
+    public func setDefaultActiveKVSpillColdPageBudget(_ pages: Int) {
+        activeKVSpillColdPageBudget = Self.spillColdPageOverride ?? max(0, pages)
+    }
+#endif
     let args: Inkling2LoopConfiguration
     public let model: Inkling2LoopModelInner
     @ModuleInfo(key: "lm_head") var lmHead: Linear
@@ -1944,6 +1977,16 @@ public final class Inkling2LoopModel: Module, LLMModel, ModalityBearing {
         return logits(hidden, matchDecode: matchDecode)
     }
 
+    public func generationForward(
+        _ input: LMInput.Text, cache: [KVCache]?, state: LMOutput.State?
+    ) throws -> LMOutput {
+        guard cache?.contains(where: { ($0 as? Inkling2VisitCache)?.usesActiveKVSpill == true }) == true else {
+            return self(input, cache: cache, state: state)
+        }
+        let h = try model.forwardChecked(input.tokens, cache: cache, capture: nil, recorder: nil)
+        return LMOutput(logits: logits(h))
+    }
+
     /// Chunked text prefill. Non-final chunks run the trunk only (no 200k-vocab logits); the
     /// cache is evaluated between chunks so each chunk's activations are released. The last
     /// chunk's logits are computed for its final row only.
@@ -1958,6 +2001,29 @@ public final class Inkling2LoopModel: Module, LLMModel, ModalityBearing {
         let embeddings = try imageEmbeddings(ids: ids, image: input.image)
         let n = ids.dim(1)
         let requested = max(windowSize ?? 512, 1)
+        if cache.contains(where: { ($0 as? Inkling2VisitCache)?.usesActiveKVSpill == true }) {
+            guard ids.dim(0) == 1, embeddings == nil, n > 0 else {
+                throw GenerationFailure(stage: .preparation, cause: "Inkling SSD KV requires a single text sequence")
+            }
+            // Respect the admitted staging geometry even when the adaptive chunker would grow.
+            var start = 0
+            let step = min(128, requested)
+            while true {
+                try Task.checkCancellation()
+                let end = min(start + step, n)
+                let h = try model.forwardChecked(
+                    ids[0..., start..<end], cache: cache, capture: nil, recorder: nil)
+                PrefillProgressReporter.reportCompletedUnits(end)
+                if end == n {
+                    return .logits(LMOutput(logits: logits(h[0..., (h.dim(1) - 1)..., 0...])))
+                }
+                try withError { error in
+                    MLX.eval(cache)
+                    try error.check()
+                }
+                start = end
+            }
+        }
         let probeChunker = AdaptivePrefillChunker(requestedStep: requested, cache: cache)
         // Preserve the 1024 fast path on Metal 4 NAX short prompts while bounding
         // Metal 3 (M1–M4) and long contexts via AdaptivePrefillChunker (APPLE-MACOS-3FJ).
@@ -2707,3 +2773,192 @@ extension Inkling2LoopModel: DFlash2WidthLadderPolicy {
     public var dflash2BoundsCostsByWiderRungs: Bool { true }
     public var dflash2ProbesWhileEvidenceIsThin: Bool { true }
 }
+
+// The upstream trunk keeps one separate packed convolution state per visit.
+extension Inkling2LoopModel {
+    private func visitCaches(indexed: Bool) -> [KVCache] {
+        let visits = (0..<args.numCacheSlots).map { slot -> KVCache in
+            let visit = args.isSliding(args.sourceLayer(ofSlot: slot))
+                ? Inkling2VisitCache(window: args.slidingWindowSize) : Inkling2VisitCache()
+            visit.indexedHistory = indexed
+            return visit
+        }
+        return visits + (0..<args.numCacheSlots).map { _ in MambaCache(slots: 1) as KVCache }
+    }
+
+    public func newIndexedPrefillCache() -> [KVCache] { visitCaches(indexed: true) }
+
+    public func newCache(parameters: GenerateParameters?, indexedHistory: Bool) -> [KVCache] {
+        indexedHistory ? newIndexedPrefillCache() : newCache(parameters: parameters)
+    }
+}
+
+#if canImport(Darwin)
+extension Inkling2LoopModel: ActiveKVSpillModel {
+    private var globalSlots: [Int] {
+        (0..<args.numCacheSlots).filter { !args.isSliding(args.sourceLayer(ofSlot: $0)) }
+    }
+
+    public var activeKVSpillGeometry: ActiveKVSpillGeometry? {
+        let global = globalSlots.count
+        let local = args.numCacheSlots - global
+        guard global > 0 else { return nil }
+        let globalToken = args.numKeyValueHeads * args.headDim * 2 * 4
+        let localToken = (args.swaNumKeyValueHeads ?? args.numKeyValueHeads)
+            * (args.swaHeadDim ?? args.headDim) * 2 * 4
+        let page = 1024, step = 128
+        let localBytes = localToken * (args.slidingWindowSize + step) * local
+        let pageAndStaging = globalToken * page * (global + 6)
+        let scoreTile = args.numAttentionHeads * step * page * MemoryLayout<Float>.size * 4
+        let convBytes = args.numCacheSlots * args.convStateWidth * 3 * MemoryLayout<Float>.size
+        return ActiveKVSpillGeometry(
+            pageTokens: page, prefillStepSize: step, diskBytesPerToken: globalToken * global,
+            residentBytesPerToken: activeKVSpillColdPageBudget > 0 ? (globalToken + 128) * global / page : 0,
+            fixedResidentBytes: localBytes + pageAndStaging + scoreTile + convBytes)
+    }
+
+    public func newSpillCache(
+        parameters: GenerateParameters?, directory: URL, pageTokens: Int, byteLimit: Int
+    ) throws -> [KVCache] {
+        let slots = globalSlots
+        guard !slots.isEmpty, pageTokens > 0, byteLimit >= slots.count else {
+            throw GenerationFailure(stage: .preparation, cause: "Invalid Inkling SSD KV allowance")
+        }
+        let cache = visitCaches(indexed: false)
+        for slot in slots {
+            let visit = cache[slot] as! Inkling2VisitCache
+            visit.spillHistory = ActiveKVSpillHistory(
+                directory: directory, pageTokens: pageTokens, byteLimit: byteLimit / slots.count,
+                coldPageBudget: activeKVSpillColdPageBudget)
+        }
+        return cache
+    }
+}
+#endif
+
+public final class Inkling2VisitCache: BaseKVCache, ActiveKVSpillCache {
+#if canImport(Darwin)
+    fileprivate var spillHistory: ActiveKVSpillHistory?
+#endif
+    package var usesActiveKVSpill: Bool {
+#if canImport(Darwin)
+        spillHistory != nil
+#else
+        false
+#endif
+    }
+    private var keys: MLXArray?, values: MLXArray?
+    private let window: Int?
+    fileprivate var indexedHistory = false
+    fileprivate var usesReferenceDecodeRouting = false
+    private var backingKeys: MLXArray?
+    private var backingValues: MLXArray?
+    private var writeIndex = 0
+    public override init() {
+        self.window = nil
+        super.init()
+    }
+
+    init(window: Int) {
+        precondition(window > 0)
+        self.window = window
+        super.init()
+    }
+
+    /// Keep the reference router for single-token decode in this request.
+    public func useReferenceDecodeRouting() {
+        usesReferenceDecodeRouting = true
+    }
+
+    // Generic chunked prefill evaluates the cache through Evaluatable, not
+    // through its serialized state getter. Include every owned backing array.
+    public override func innerState() -> [MLXArray] {
+#if canImport(Darwin)
+        if let spillHistory {
+            return spillHistory.residentState
+        }
+#endif
+        return [keys, values].compactMap { $0 }
+    }
+    override public func update(keys newKeys: MLXArray, values newValues: MLXArray) -> (MLXArray, MLXArray) {
+        if indexedHistory {
+            let saved = keys?.dim(2) ?? 0
+            let incoming = newKeys.dim(2)
+            if backingKeys == nil || writeIndex + incoming > (backingKeys?.dim(2) ?? 0) {
+                let capacity = ((saved + incoming + 127) / 128) * 128
+                func extend(_ history: MLXArray?, like new: MLXArray) -> MLXArray {
+                    var shape = new.shape
+                    shape[2] = capacity - saved
+                    let extra = MLXArray.zeros(shape, dtype: new.dtype)
+                    return history.map { concatenated([$0, extra], axis: 2) } ?? extra
+                }
+                backingKeys = extend(keys, like: newKeys)
+                backingValues = extend(values, like: newValues)
+                writeIndex = saved
+            }
+            let start = writeIndex - saved
+            let end = writeIndex + incoming
+            backingKeys![.ellipsis, writeIndex..<end, 0...] = newKeys
+            backingValues![.ellipsis, writeIndex..<end, 0...] = newValues
+            let chunkKeys = backingKeys![.ellipsis, start..<end, 0...]
+            let chunkValues = backingValues![.ellipsis, start..<end, 0...]
+            let retained = window.map { max(start, end - $0) } ?? start
+            keys = backingKeys![.ellipsis, retained..<end, 0...]
+            values = backingValues![.ellipsis, retained..<end, 0...]
+            writeIndex = end
+            offset += incoming
+            return (chunkKeys, chunkValues)
+        }
+        let chunkKeys = keys.map { concatenated([$0, newKeys], axis: 2) } ?? newKeys
+        let chunkValues = values.map { concatenated([$0, newValues], axis: 2) } ?? newValues
+        offset += newKeys.dim(2)
+        if let window, chunkKeys.dim(2) > window {
+            let start = chunkKeys.dim(2) - window
+            keys = contiguous(chunkKeys[0..., 0..., start..., 0...])
+            values = contiguous(chunkValues[0..., 0..., start..., 0...])
+        } else {
+            keys = chunkKeys
+            values = chunkValues
+        }
+        // The first query in a multi-token chunk can still see history that
+        // the last query has passed. Evict only from next call's saved state.
+        return (chunkKeys, chunkValues)
+    }
+    public override var state: [MLXArray] {
+        get { [keys, values].compactMap { $0 } }
+        set {
+            precondition(newValue.isEmpty || newValue.count == 2)
+            backingKeys = nil
+            backingValues = nil
+            writeIndex = 0
+            keys = newValue.first
+            values = newValue.last
+            offset = keys?.dim(2) ?? 0
+        }
+    }
+
+    override public var metaState: [String] {
+        get { ["inkling2-visit-v1", String(offset)] }
+        set { if newValue.count == 2, newValue[0] == "inkling2-visit-v1", let n = Int(newValue[1]) { offset = n } }
+    }
+    override public func copy() -> any KVCache {
+        let c = window.map { Inkling2VisitCache(window: $0) } ?? Inkling2VisitCache()
+        c.indexedHistory = indexedHistory
+        c.usesReferenceDecodeRouting = usesReferenceDecodeRouting
+        c.keys = keys.map { $0 * 1 }; c.values = values.map { $0 * 1 }
+        c.offset = offset
+        return c
+    }
+}
+
+#if canImport(Darwin)
+extension Inkling2VisitCache: ActiveKVSpillPrefixLayer {
+    package var activeKVSpillHistory: ActiveKVSpillHistory? { spillHistory }
+
+    package func prefixCopy(spillHistory: ActiveKVSpillHistory) -> any KVCache {
+        let saved = copy() as! Inkling2VisitCache
+        saved.spillHistory = spillHistory
+        return saved
+    }
+}
+#endif
