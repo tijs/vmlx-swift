@@ -850,17 +850,6 @@ public final class CacheCoordinator: @unchecked Sendable {
             || usesExactBoundaryResidentRAMTier
     }
 
-    /// Reserve before copying. The snapshot is optional and never evicts
-    /// another tier or calls back under the budget lock. Typed N-1 captures
-    /// have a separate persistence contract and do not pass through here.
-    func retainExactPromptSnapshot(from cache: [KVCache]) -> RetainedPromptCacheSnapshot? {
-        guard canPersistBoundaries,
-            diskCache != nil || !cacheCannotUsePagedCoordinatorRestore(cache)
-                || cacheCanUsePagedWithRotatingCompanion(cache)
-        else { return nil }
-        return retainPromptSnapshot(from: cache, copy: copy)
-    }
-
     private func retainPromptSnapshot(from cache: [KVCache], copy: Bool) -> RetainedPromptCacheSnapshot? {
         guard promptSnapshotStoreAdmission(cache) else { return nil }
         // Most copies compact `state`; innerState also covers occupied
