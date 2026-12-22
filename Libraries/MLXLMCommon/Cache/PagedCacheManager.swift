@@ -16,6 +16,10 @@ public struct CacheStats: Sendable {
     public var cacheHits: Int = 0
     public var cacheMisses: Int = 0
     public var evictions: Int = 0
+    /// Conservative retained storage charge including compact-buffer slack.
+    public var residentBytes: Int = 0
+    public var companionBytes: Int = 0
+    public var maxResidentBytes: Int? = nil
 }
 
 // MARK: - PrefixFetchResult
@@ -113,6 +117,7 @@ public final class PagedCacheManager: @unchecked Sendable {
             freeQueue.append(blocks[i])
         }
 
+        stats.maxResidentBytes = maxBytes
         stats.totalBlocks = maxBlocks
         stats.freeBlocks = maxBlocks - 1
     }
@@ -141,6 +146,7 @@ public final class PagedCacheManager: @unchecked Sendable {
             hashMap.remove(block)
             stats.evictions += 1
         }
+        removeStorageCharge(block)
         block.reset()
         block.incrementRef()
         stats.allocatedBlocks += 1
@@ -174,7 +180,7 @@ public final class PagedCacheManager: @unchecked Sendable {
         if let maxBytes, bytes > maxBytes { return false }
         while !retainedAccount.reserve(bytes) {
             guard let victim = freeQueue.popFirst(where: {
-                $0.refCount == 0 && ($0.cacheData != nil || $0.boundaryCompanionData != nil)
+                $0.refCount == 0 && storageCharges[$0.blockId] != nil
             }) else { return false }
             hashMap.remove(victim)
             removeStorageCharge(victim)
@@ -208,6 +214,7 @@ public final class PagedCacheManager: @unchecked Sendable {
         if block.refCount == 0 {
             if block.blockHash == nil || block.cacheData == nil || block.tokenIds.isEmpty {
                 hashMap.remove(block)
+                removeStorageCharge(block)
                 block.reset()
             }
             freeQueue.append(block)
@@ -274,6 +281,7 @@ public final class PagedCacheManager: @unchecked Sendable {
         }
 
         stats = CacheStats()
+        stats.maxResidentBytes = maxBytes
         stats.totalBlocks = maxBlocks
         stats.freeBlocks = maxBlocks - 1
     }

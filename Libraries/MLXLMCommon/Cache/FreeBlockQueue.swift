@@ -72,6 +72,19 @@ public final class FreeBlockQueue: @unchecked Sendable {
         return frontNode.block
     }
 
+    /// Detach the first eligible block without disturbing the rest of the LRU order.
+    public func popFirst(where predicate: (CacheBlock) -> Bool) -> CacheBlock? {
+        var node = head
+        while let current = node {
+            if predicate(current.block) {
+                unlinkNode(current)
+                return current.block
+            }
+            node = current.next
+        }
+        return nil
+    }
+
     /// Remove a specific block from the queue by its ``CacheBlock/blockId``.
     ///
     /// This is a no-op if the block is not in the queue.
