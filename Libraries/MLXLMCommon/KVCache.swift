@@ -3697,9 +3697,8 @@ public func maybeQuantizeKVCache(
         return
 
     case .affine(let bits, let groupSize):
-        // Affine cache quantization remains limited to top-level plain KVCacheSimple layers
-        // whose head dim is divisible by `groupSize`. Specialized caches (`QSAKVCache`,
-        // `DeepseekV4Cache`, `MambaCache`, `RotatingKVCache`, `NonQuantizableKVCache`) are skipped.
+        promoteAffineRotatingCaches(&cache, bits: bits, groupSize: groupSize, after: quantizedKVStart)
+        // Keep upstream's eligibility checks for plain and specialized layers.
         let hasEligibleLayer = cache.contains { layer in
             if let simple = layer as? KVCacheSimple,
                 type(of: simple) == KVCacheSimple.self,
@@ -3731,19 +3730,38 @@ public func maybeQuantizeKVCache(
     }
 
     // Legacy path: use kvBits if set
-    let firstSimple = cache.first { $0 is KVCacheSimple && !($0 is NonQuantizableKVCache) }
+    let firstKV = cache.first {
+        ($0 is KVCacheSimple || type(of: $0) == RotatingKVCache.self) && !($0 is NonQuantizableKVCache)
+    }
     guard let kvBits = kvBits,
-        !cache.contains(where: { $0 is QuantizedKVCache }),
-        let ref = firstSimple, ref.offset > quantizedKVStart
+        !cache.contains(where: { $0 is QuantizedKVCache || $0 is QuantizedRotatingKVCache }),
+        let ref = firstKV, ref.offset > quantizedKVStart
     else {
         return
     }
 
+    promoteAffineRotatingCaches(&cache, bits: kvBits, groupSize: kvGroupSize, after: quantizedKVStart)
     for i in 0..<cache.count {
-            if cache[i] is NonQuantizableKVCache { continue }
+        if cache[i] is NonQuantizableKVCache { continue }
         if cache[i] is QSAKVCache { continue }  // osaurus#2525: keep the indexer lane
         if let simpleCache = cache[i] as? KVCacheSimple {
             cache[i] = simpleCache.toQuantized(groupSize: kvGroupSize, bits: kvBits)
         }
+    }
+}
+
+/// Specialized rings own additional state and must keep their original cache type.
+private func promoteAffineRotatingCaches(
+    _ cache: inout [KVCache], bits: Int, groupSize: Int, after start: Int
+) {
+    guard groupSize > 0 else { return }
+    for i in cache.indices {
+        guard type(of: cache[i]) == RotatingKVCache.self,
+            let ring = cache[i] as? RotatingKVCache,
+            ring.offset > start,
+            let keys = ring.keys, let values = ring.values,
+            keys.dim(-1) % groupSize == 0, values.dim(-1) % groupSize == 0
+        else { continue }
+        cache[i] = ring.toQuantized(groupSize: groupSize, bits: bits, mode: .affine)
     }
 }
