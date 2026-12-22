@@ -1642,6 +1642,9 @@ public class Qwen35TextModel: Module, LLMModel, KVCacheDimensionProvider, Hidden
             if layer.isLinear {
                 return MambaCache()
             }
+            if let window = parameters?.maxKVWindowSize, window > 0 {
+                return RotatingKVCache(maxSize: window, keep: min(4, window - 1))
+            }
             if let maxKVSize = parameters?.maxKVSize {
                 return RotatingKVCache(maxSize: maxKVSize, keep: 4)
             }

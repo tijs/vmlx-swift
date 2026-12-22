@@ -4251,6 +4251,7 @@ public actor BatchEngine {
             let sharedPromptAdditionalBoundaries = Array(Set(
                 slot.originalInput.cachePrefixTokenCounts
                     + [sharedPromptStripBoundary].compactMap { $0 }
+                    + slot.parameters.ssmAnchorBoundaries.filter { $0 > 0 && $0 <= promptTokens.count }
             ))
             // Preserve the generation-scaffold-stripped checkpoint as the
             // canonical fallback, without also saving the redundant exact

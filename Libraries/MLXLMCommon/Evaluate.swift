@@ -200,6 +200,13 @@ public struct GenerateParameters: Sendable {
     public var enableCompiledDecode: Bool = false
     public var compiledMaxCacheLength: Int? = nil
 
+    /// Avoid tracing a fixed-size decode buffer for very long prompts.
+    public var compiledDecodeMaxPromptOffset: Int? = nil
+    /// Optional attention ring bound, independent of total generation capacity.
+    public var maxKVWindowSize: Int? = nil
+    /// Additional absolute prompt boundaries for recurrent companion checkpoints.
+    public var ssmAnchorBoundaries: [Int] = []
+
     /// Runtime accelerator selection for generation.
     ///
     /// Defaults to `VMLX_ACCELERATOR` when present, otherwise `.metal`.
@@ -391,6 +398,8 @@ public struct GenerateParameters: Sendable {
         kvMode: KVQuantizationMode = .none,
         enableCompiledDecode: Bool = false,
         compiledMaxCacheLength: Int? = nil,
+        compiledDecodeMaxPromptOffset: Int? = nil,
+        maxKVWindowSize: Int? = nil,
         accelerationMode: AccelerationMode? = nil,
         enableCompiledBatchDecode: Bool = false,
         compiledBatchBuckets: [Int] = [1, 2, 4],
@@ -417,6 +426,8 @@ public struct GenerateParameters: Sendable {
         self.kvMode = kvMode
         self.enableCompiledDecode = enableCompiledDecode
         self.compiledMaxCacheLength = compiledMaxCacheLength
+        self.compiledDecodeMaxPromptOffset = compiledDecodeMaxPromptOffset
+        self.maxKVWindowSize = maxKVWindowSize
         self.accelerationMode =
             accelerationMode ?? AccelerationRuntime.requestedMode()
         self.enableCompiledBatchDecode = enableCompiledBatchDecode
@@ -2705,8 +2716,8 @@ public struct TokenIterator: TokenIteratorProtocol {
         if let visitCoordinator, let visitModel {
             let length = visitModel.alignedVisitPrefixLength
             let step = effectiveParameters.prefillStepSize
-            if [128, 256].contains(step), length.isMultiple(of: step),
-               promptTokenCount > length, promptTokenCount <= 4096,
+            if visitCoordinator.config.visitPrefixPolicy.admits(step: step, tokens: promptTokenCount),
+               length.isMultiple(of: step), promptTokenCount > length,
                input.cachePromptIntent == .generation, input.cacheRestorePolicy == .standard,
                !input.hasMediaContent, input.text.mask == nil, !input.requiresPostPrepareCacheKey,
                self.cache.count == 48, self.cache.allSatisfy({ $0.offset == 0 }),
@@ -2953,10 +2964,12 @@ public struct TokenIterator: TokenIteratorProtocol {
             // The iterator knows the whole run's extent here, so size the
             // buffer to fit it; an explicit compiledMaxCacheLength wins.
             let promptOffset = self.cache.map(\.offset).max() ?? 0
-            let neededLength = effectiveParameters.maxTokens.map { promptOffset + $0 + 8 }
-            try setupCompiledDecode(
-                maxCacheLength: effectiveParameters.compiledMaxCacheLength
-                    ?? Swift.max(4096, neededLength ?? 4096))
+            if promptOffset <= (effectiveParameters.compiledDecodeMaxPromptOffset ?? Int.max) {
+                let neededLength = effectiveParameters.maxTokens.map { promptOffset + $0 + 8 }
+                try setupCompiledDecode(
+                    maxCacheLength: effectiveParameters.compiledMaxCacheLength
+                        ?? Swift.max(4096, neededLength ?? 4096))
+            }
         }
         if case .uno(let adapterPath, let blockSize) = effectiveParameters.draftStrategy {
             setupUno(
@@ -4369,6 +4382,7 @@ public struct TokenIterator: TokenIteratorProtocol {
         var sharedPromptRederivedStates: [Int: [MLXArray]]?
         let sharedPromptAdditionalBoundaries = Array(Set(
             cachePrefixTokenCounts + [hybridStripBoundary].compactMap { $0 }
+                + (cacheInitParameters?.ssmAnchorBoundaries ?? []).filter { $0 > 0 && $0 <= promptTokenIds.count }
         ))
         // When a hybrid prompt exposes a generation-suffix-stripped boundary,
         // that is the canonical fallback checkpoint. Avoid redundant exact
