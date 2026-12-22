@@ -1,10 +1,27 @@
 import Foundation
 import MLX
-import MLXLLM
 @testable import MLXLMCommon
 import XCTest
 
-final class InklingVisitPrefixTests: XCTestCase {
+final class AlignedVisitPrefixTests: XCTestCase {
+    private final class VisitCache: BaseKVCache {
+        private var arrays: [MLXArray] = []
+
+        override var state: [MLXArray] {
+            get { arrays }
+            set {
+                arrays = newValue
+                offset = arrays.first?.dim(2) ?? 0
+            }
+        }
+
+        override func copy() -> any KVCache {
+            let result = VisitCache()
+            result.state = arrays.map { $0 + 0 }
+            return result
+        }
+    }
+
     func testSnapshotIsolationClearAndBudget() throws {
         try Device.withDefaultDevice(.cpu) {
             let owner = UUID()
@@ -18,7 +35,7 @@ final class InklingVisitPrefixTests: XCTestCase {
             }
             let stored = key([1, 2, 3, 4])
             let visits = (0..<48).map { _ in
-                let c = Inkling2VisitCache()
+                let c = VisitCache()
                 c.state = Array(repeating: MLXArray.ones([1, 1, 4, 1]), count: 6)
                 return c
             }
@@ -53,7 +70,7 @@ final class InklingVisitPrefixTests: XCTestCase {
 
             let longer = key([1, 2, 3, 4, 5, 6])
             let extended = (0..<48).map { _ in
-                let c = Inkling2VisitCache()
+                let c = VisitCache()
                 c.state = Array(repeating: MLXArray.ones([1, 1, 6, 1]), count: 6)
                 return c
             }
