@@ -439,10 +439,12 @@ public protocol QuantizedKVCacheProtocol: KVCache {
 
 /// Base cache implementation providing default behaviors
 open class BaseKVCache: KVCache {
+    /// Allow model modules to own cache state for architecture-specific layers.
+    public init() {}
     public var offset: Int = 0
     public var maxSize: Int? { nil }
 
-    public func innerState() -> [MLXArray] { [] }
+    open func innerState() -> [MLXArray] { [] }
 
     open func update(keys: MLXArray, values: MLXArray) -> (MLXArray, MLXArray) {
         fatalError("update(keys:values:) must be implemented by subclass")
