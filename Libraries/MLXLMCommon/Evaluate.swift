@@ -2121,6 +2121,10 @@ public struct TokenIterator: TokenIteratorProtocol {
             ($0 as? any ActiveKVSpillCache)?.usesActiveKVSpill == true
         } ?? false
         if usesActiveSpill {
+            let tokens = input.text.tokens
+            guard tokens.size > 0, tokens.ndim == 1 || (tokens.ndim == 2 && tokens.dim(0) == 1) else {
+                throw GenerationFailure(stage: .preparation, cause: "Active SSD KV requires one nonempty sequence")
+            }
 #if canImport(Darwin)
             let supportsMedia = (model as? any ActiveKVSpillModel)?.supportsActiveKVSpillMedia == true
 #else
@@ -2187,6 +2191,9 @@ public struct TokenIterator: TokenIteratorProtocol {
         }
 
         let parameterProcessor = effectiveParameters.processor()
+        guard extraLogitProcessor == nil || additionalProcessor == nil else {
+            throw GenerationFailure(stage: .preparation, cause: "Specify only one additional logit processor")
+        }
         if let extraLogitProcessor = extraLogitProcessor ?? additionalProcessor {
             if let parameterProcessor {
                 self.processor = ChainedLogitProcessor(first: parameterProcessor, second: extraLogitProcessor)

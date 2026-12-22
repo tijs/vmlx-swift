@@ -1634,12 +1634,12 @@ public final class Inkling2LoopModelInner: Module {
         var stack: MLXArray? = nil
         // The fused paths write upstream resident KV directly.
         let visitCache = cache?.first is Inkling2VisitCache
-        let fastDecode = !visitCache &&
-            inklingUseKernels && cache != nil && ids.dim(0) == 1 && ids.dim(1) == 1
+        let fastDecode =
+            !visitCache && inklingUseKernels && cache != nil && ids.dim(0) == 1 && ids.dim(1) == 1
             && !Inkling2Runtime.forceGeneralDecode && decodeSupported && recorder == nil
         // Short multi-row calls (speculative verify, small chunks) take the fused multi-row path.
-        let multiRow = !visitCache &&
-            inklingUseKernels && cache != nil && ids.dim(0) == 1 && ids.dim(1) > 1
+        let multiRow =
+            !visitCache && inklingUseKernels && cache != nil && ids.dim(0) == 1 && ids.dim(1) > 1
             && ids.dim(1) <= 16 && !Inkling2Runtime.forceGeneralDecode
             && decodeSupported
         let matchDecode = recorder != nil && usesMixedRoutedExperts
@@ -2002,7 +2002,7 @@ public final class Inkling2LoopModel: Module, LLMModel, ModalityBearing {
         let n = ids.dim(1)
         let requested = max(windowSize ?? 512, 1)
         if cache.contains(where: { ($0 as? Inkling2VisitCache)?.usesActiveKVSpill == true }) {
-            guard ids.dim(0) == 1, embeddings == nil, n > 0 else {
+            guard ids.dim(0) == 1, embeddings == nil, input.text.mask == nil, n > 0 else {
                 throw GenerationFailure(stage: .preparation, cause: "Inkling SSD KV requires a single text sequence")
             }
             // Respect the admitted staging geometry even when the adaptive chunker would grow.
@@ -2810,7 +2810,11 @@ extension Inkling2LoopModel: ActiveKVSpillModel {
         let localBytes = localToken * (args.slidingWindowSize + step) * local
         let pageAndStaging = globalToken * page * (global + 6)
         let scoreTile = args.numAttentionHeads * step * page * MemoryLayout<Float>.size * 4
-        let convBytes = args.numCacheSlots * args.convStateWidth * 3 * MemoryLayout<Float>.size
+        let convBytes = (0..<args.numCacheSlots).reduce(0) { total, slot in
+            let heads = args.heads(args.sourceLayer(ofSlot: slot))
+            let width = 2 * (heads.kv * heads.dim + args.hiddenSize)
+            return total + width * (args.sconvKernelSize - 1) * MemoryLayout<Float>.size
+        }
         return ActiveKVSpillGeometry(
             pageTokens: page, prefillStepSize: step, diskBytesPerToken: globalToken * global,
             residentBytesPerToken: activeKVSpillColdPageBudget > 0 ? (globalToken + 128) * global / page : 0,
@@ -2870,8 +2874,7 @@ public final class Inkling2VisitCache: BaseKVCache, ActiveKVSpillCache {
         usesReferenceDecodeRouting = true
     }
 
-    // Generic chunked prefill evaluates the cache through Evaluatable, not
-    // through its serialized state getter. Include every owned backing array.
+    // The packed convolution lives in its companion MambaCache.
     public override func innerState() -> [MLXArray] {
 #if canImport(Darwin)
         if let spillHistory {

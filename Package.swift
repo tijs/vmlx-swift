@@ -892,6 +892,7 @@ let package = Package(
                 "ActiveKVSpillFileTests.swift",
                 "KVTileSoftmaxTests.swift",
                 "InklingSpilledAttentionTests.swift",
+                "InklingSpillIntegrationTests.swift",
                 "MultiRowDecodeAttentionTests.swift",
                 "FastGPUSamplerFocusedTests.swift",
                 "ProposalHeadStampTests.swift",

@@ -247,6 +247,9 @@ public enum ToolCallFormat: String, Sendable, Codable, CaseIterable {
     /// `<|message_model|>f<|content_invoke_tool_json|>{"name":"f","args":{…}}<|end_message|>`.
     case inkling
 
+    /// Mei uses the architecture name for the same channel envelope.
+    public static var inkling2: Self { .inkling }
+
     /// ERNIE 5.5 invoke blocks.
     case ernie55
 
