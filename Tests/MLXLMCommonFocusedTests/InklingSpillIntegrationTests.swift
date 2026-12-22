@@ -13,11 +13,11 @@ final class InklingSpillIntegrationTests: XCTestCase {
     func configurationData() throws -> Data {
         try JSONSerialization.data(withJSONObject: [
             "model_type":"inkling2_loop", "text_config":[
-                "model_type":"inkling2_loop_text", "hidden_size":8, "num_hidden_layers":4,
-                "vocab_size":32,"unpadded_vocab_size":31,"num_attention_heads":2,"num_key_value_heads":1,"head_dim":4,
-                "swa_num_attention_heads":2,"swa_num_key_value_heads":1,"swa_head_dim":4,
+                "model_type":"inkling2_loop_text", "hidden_size":32, "num_hidden_layers":4,
+                "vocab_size":32,"unpadded_vocab_size":31,"num_attention_heads":2,"num_key_value_heads":1,"head_dim":16,
+                "swa_num_attention_heads":2,"swa_num_key_value_heads":1,"swa_head_dim":16,
                 "d_rel":2,"rel_extent":4,"sliding_window_size":3,"sconv_kernel_size":2,
-                "intermediate_size":8,"n_routed_experts":4,"num_experts_per_tok":2,"n_shared_experts":0,
+                "intermediate_size":32,"n_routed_experts":4,"num_experts_per_tok":2,"n_shared_experts":0,
                 "n_layers_per_attn_res_block":1,"local_layer_ids":[0,2],"rms_norm_eps":1e-6,
                 "route_scale":2.0,"qk_l2_clip_threshold":4.0,"rel_l2_clip_threshold":2.0,
                 "mlp_gate_softcap":4.0,"mlp_up_softcap":25.0,"final_logit_softcapping":30.0,
@@ -39,7 +39,7 @@ final class InklingSpillIntegrationTests: XCTestCase {
                 pageTokens: 2, byteLimit: 65536)
             XCTAssertEqual(spilled.count, 16)
             XCTAssertEqual(spilled.filter { $0 is MambaCache }.count, 8)
-            XCTAssertEqual(model.activeKVSpillGeometry?.diskBytesPerToken, 4 * 4 * 2 * 4)
+            XCTAssertEqual(model.activeKVSpillGeometry?.diskBytesPerToken, 4 * 16 * 2 * 4)
             for tokens in [[1, 3, 5], [7, 9], [11]] {
                 let input = MLXArray(tokens).expandedDimensions(axis: 0)
                 let expected = model(input, cache: resident)
