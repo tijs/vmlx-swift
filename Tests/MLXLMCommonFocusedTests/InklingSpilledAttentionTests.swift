@@ -103,7 +103,7 @@ final class InklingSpilledAttentionTests: XCTestCase {
                         .reshaped([1, 24, rows, 1]).asType(dtype)
                     let mask = inklingBandedMask(
                         relative: relative, projection: projection, offset: count - rows,
-                        count: count, window: 0, extent: extent)
+                        count: count, extent: extent)
                     let zero = MLXArray.zeros([1, 8, 1, 128], dtype: dtype)
                     let expected = MLXFast.scaledDotProductAttention(
                         queries: query, keys: concatenated([keys, zero], axis: 2),
@@ -218,5 +218,21 @@ final class InklingSpilledAttentionTests: XCTestCase {
             XCTAssertEqual(history.count, 0)
         }
     }
+}
+#endif
+
+#if canImport(Darwin)
+/// Dense causal reference independent of the paged kernel.
+private func inklingBandedMask(
+    relative: MLXArray, projection: MLXArray, offset: Int, count: Int, extent: Int
+) -> MLXArray {
+    let rows = relative.dim(1)
+    let projected = matmul(relative, projection).transposed(0, 2, 1, 3)
+    let positions = MLXArray(Int32(offset)..<Int32(offset + rows)).expandedDimensions(axis: 1)
+    let distance = (positions - MLXArray(Int32(0)..<Int32(count))).reshaped([1, 1, rows, count])
+    let indices = broadcast(clip(distance, min: 0, max: extent - 1),
+                            to: [relative.dim(0), relative.dim(2), rows, count])
+    let bias = MLX.where(distance .>= extent, MLXArray(Float(0)), takeAlong(projected, indices, axis: -1))
+    return MLX.where(distance .< 0, MLXArray(Float(-1e30)), bias).asType(relative.dtype)
 }
 #endif
