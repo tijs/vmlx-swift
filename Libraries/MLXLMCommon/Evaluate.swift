@@ -65,35 +65,48 @@ public protocol LogitProcessor {
     mutating func didSample(token: MLXArray)
 }
 
-/// Composes two logit processors sequentially (`first` then `second`) while
-/// delegating `independentCopy()` to both inner processors. Does not conform to
-/// ``ConstraintFailureReporting`` so ordinary request-local processors never
-/// masquerade as grammar-constrained structured output.
-private struct ChainedLogitProcessor: LogitProcessor {
-    private var first: any LogitProcessor
-    private var second: any LogitProcessor
+/// Run request-specific constraints after the optional parameter processor.
+/// Each speculative copy needs independent state for both processors.
+public struct CompositeLogitProcessor: LogitProcessor {
 
-    init(first: any LogitProcessor, second: any LogitProcessor) {
-        self.first = first
-        self.second = second
+    /// The built-in effective processor (`GenerateParameters.processor()`),
+    /// or `nil` when the parameters configure no penalty stage at all.
+    var base: LogitProcessor?
+
+    /// The request-supplied processor. Runs last.
+    var additional: LogitProcessor
+
+    public init(base: LogitProcessor?, additional: LogitProcessor) {
+        self.base = base
+        self.additional = additional
     }
 
-    mutating func prompt(_ prompt: MLXArray) {
-        first.prompt(prompt)
-        second.prompt(prompt)
+    /// Deep copy: BOTH members may hold reference-typed state
+    /// (`GeneratedTokenCounts`, embedder state), so the default value copy is
+    /// not enough — see ``LogitProcessor/independentCopy()``.
+    public func independentCopy() -> Self {
+        var copy = self
+        copy.base = base?.independentCopy()
+        copy.additional = additional.independentCopy()
+        return copy
     }
 
-    func process(logits: MLXArray) -> MLXArray {
-        second.process(logits: first.process(logits: logits))
+    mutating public func prompt(_ prompt: MLXArray) {
+        base?.prompt(prompt)
+        additional.prompt(prompt)
     }
 
-    func independentCopy() -> Self {
-        Self(first: first.independentCopy(), second: second.independentCopy())
+    public func process(logits: MLXArray) -> MLXArray {
+        var logits = logits
+        if let base {
+            logits = base.process(logits: logits)
+        }
+        return additional.process(logits: logits)
     }
 
-    mutating func didSample(token: MLXArray) {
-        first.didSample(token: token)
-        second.didSample(token: token)
+    mutating public func didSample(token: MLXArray) {
+        base?.didSample(token: token)
+        additional.didSample(token: token)
     }
 }
 
@@ -2207,7 +2220,7 @@ public struct TokenIterator: TokenIteratorProtocol {
         }
         if let extraLogitProcessor = extraLogitProcessor ?? additionalProcessor {
             if let parameterProcessor {
-                self.processor = ChainedLogitProcessor(first: parameterProcessor, second: extraLogitProcessor)
+                self.processor = CompositeLogitProcessor(base: parameterProcessor, additional: extraLogitProcessor)
             } else {
                 self.processor = extraLogitProcessor
             }
