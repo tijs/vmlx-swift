@@ -144,6 +144,7 @@ public struct CacheCoordinatorConfig: Sendable {
         enableDiskCache: Bool = false,
         pagedBlockSize: Int = 64,
         maxCacheBlocks: Int = 1000,
+        maxCacheBytes: Int? = nil,
         diskCacheMaxGB: Float = 10.0,
         diskCacheDir: URL? = nil,
         ssmMaxEntries: Int = 50,
@@ -158,6 +159,7 @@ public struct CacheCoordinatorConfig: Sendable {
         self.enableDiskCache = enableDiskCache
         self.pagedBlockSize = pagedBlockSize
         self.maxCacheBlocks = maxCacheBlocks
+        self.maxCacheBytes = maxCacheBytes
         self.diskCacheMaxGB = diskCacheMaxGB
         self.diskCacheDir = diskCacheDir
         self.ssmMaxEntries = ssmMaxEntries
