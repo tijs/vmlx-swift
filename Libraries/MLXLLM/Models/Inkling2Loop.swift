@@ -932,6 +932,26 @@ final class Inkling2NativeSwitchLinear: Module {
 }
 
 final class Inkling2SwitchMLP: Module {
+    // Only the M1 Max compact 2-bit, 32-token prefill has been qualified.
+    private static let indexedRoutesSupported: Bool = {
+        #if canImport(Metal)
+        GPU.deviceInfo().architecture == "applegpu_g13s"
+        #else
+        false
+        #endif
+    }()
+
+    private func eligible(_ p: Inkling2NativeSwitchLinear) -> Bool {
+        let f = p.format
+        guard f.mode == .affine, f.bits == 2, f.groupSize == 64 else { return false }
+        return p.blockScales.dtype == .bfloat16 && p.affineBiases.dtype == .bfloat16
+    }
+
+    private func routeRows(_ x: MLXArray, _ p: Inkling2NativeSwitchLinear, lhs: MLXArray, rhs: MLXArray) -> MLXArray {
+        MLX.gatherQuantizedMM(x.asType(.bfloat16), p.codes, scales: p.blockScales, biases: p.affineBiases,
+            lhsIndices: lhs, rhsIndices: rhs, groupSize: 64, bits: 2, mode: .affine).asType(f32)
+    }
+
     /// Fused gate/up exactly as the checkpoint stores it: rows ROW-INTERLEAVED (row 2i = gate_i,
     /// row 2i+1 = up_i). One gather produces both; the output's last axis is de-interleaved.
     @ModuleInfo(key: "gate_up_proj") var gateUp: Inkling2NativeSwitchLinear
@@ -963,14 +983,28 @@ final class Inkling2SwitchMLP: Module {
         var idx = inds
         var inverse: MLXArray? = nil
         let doSort = inds.size >= 64
+        let gu: MLXArray
+        var direct = false
         if doSort {
             let flat = inds.flattened()
             let order = MLX.argSort(flat)
             inverse = MLX.argSort(order)
-            xs = xs.flattened(start: 0, end: -3)[order.floorDivide(k)]
             idx = flat[order]
+            if N == 32, k == 8, x.shape == [32, 2304], x.dtype == .bfloat16,
+                gateUp.codes.shape == [128, 2304, 144], down.codes.shape == [128, 2304, 72],
+                eligible(gateUp), eligible(down), Self.indexedRoutesSupported
+            {
+                // Read the original token row for each sorted expert without
+                // expanding the 32 activations into 256 copied route rows.
+                direct = true
+                gu = routeRows(x.reshaped([N, 1, 2304]), gateUp, lhs: order.floorDivide(k), rhs: idx)
+            } else {
+                xs = xs.flattened(start: 0, end: -3)[order.floorDivide(k)]
+                gu = gateUp(xs, idx, sorted: true)
+            }
+        } else {
+            gu = gateUp(xs, idx, sorted: false)
         }
-        let gu = gateUp(xs, idx, sorted: doSort)  // [..., 1, 2I]
         let gateScale = gateUp.isNVFP4 ? gateUp.expertScale : nil
         let downScale = down.isNVFP4 ? down.expertScale : nil
         let rows = idx.size
@@ -994,9 +1028,14 @@ final class Inkling2SwitchMLP: Module {
             act = (softcap(g, gateCap) * MLX.sigmoid(g) * softcap(u, upCap))
                 .asType(x.dtype).asType(f32)
         }
-        var y = down(act, idx, sorted: doSort)  // [..., 1, H]
-        if let inverse {
-            y = y[inverse]
+        var y: MLXArray
+        if direct, let inverse {
+            // Emit the down projection in original token/slot order. Only
+            // the activation index is permuted, so the FP32 reduction is unchanged.
+            y = routeRows(act, down, lhs: inverse, rhs: inds.flattened())
+        } else {
+            y = down(act, idx, sorted: doSort)
+            if let inverse { y = y[inverse] }
         }
         y = y.reshaped([N, k, y.dim(-1)])
         if inklingUseKernels {
