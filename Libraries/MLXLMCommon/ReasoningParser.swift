@@ -157,8 +157,7 @@ public struct ReasoningParser: Sendable {
     /// Inkling (`inkling2*`) channel state. Every message opens with
     /// `<|message_model|>`, an optional header (the tool name), then ONE
     /// channel token; there is no closer per channel, only `<|end_message|>`.
-    private enum InklingChannel: Sendable { case neutral, header, thinking, text, tool }
-    private var inklingChannel: InklingChannel = .neutral
+    private var inklingStream = InklingMessageStream()
 
     /// Read-only access to the current parser state — true when the
     /// stream is currently inside a `<think>…</think>` block (or the
@@ -167,7 +166,7 @@ public struct ReasoningParser: Sendable {
     /// (a.k.a. "trapped thinking") that some reasoning-trained models
     /// exhibit on validation-style prompts.
     public var isInsideReasoning: Bool {
-        insideReasoning
+        isInklingChannelParser ? inklingStream.isReasoning : insideReasoning
     }
 
     // MARK: Init
@@ -215,12 +214,10 @@ public struct ReasoningParser: Sendable {
     /// Feed an incoming token-stream chunk. Returns zero or more segments.
     public mutating func feed(_ chunk: String) -> [ReasoningSegment] {
         guard !chunk.isEmpty else { return [] }
+        if isInklingChannelParser { return inklingStream.feed(chunk) }
         buffer.append(chunk)
         if isHarmonyChannelParser {
             return drainHarmonyChannel()
-        }
-        if isInklingChannelParser {
-            return drainInklingChannel()
         }
         return drain()
     }
@@ -228,16 +225,7 @@ public struct ReasoningParser: Sendable {
     /// Call once when the stream ends. Flushes any buffered partial text
     /// as `.content` (so we never silently drop tokens).
     public mutating func flush() -> [ReasoningSegment] {
-        if isInklingChannelParser {
-            var out = drainInklingChannel(allowPartialTagAtEnd: false)
-            if !buffer.isEmpty {
-                appendInkling(buffer, into: &out)
-                buffer.removeAll(keepingCapacity: false)
-            }
-            inklingChannel = .neutral
-            insideReasoning = false
-            return out
-        }
+        if isInklingChannelParser { return inklingStream.feed("", final: true) }
         if isHarmonyChannelParser {
             var out = drainHarmonyChannel(allowPartialTagAtEnd: false)
             if !buffer.isEmpty {
@@ -435,101 +423,11 @@ public struct ReasoningParser: Sendable {
 
     // MARK: Inkling channels
 
-    static let inklingMessageModel = "<|message_model|>"
     static let inklingThinking = "<|content_thinking|>"
-    static let inklingText = "<|content_text|>"
-    static let inklingToolJSON = "<|content_invoke_tool_json|>"
-    static let inklingToolText = "<|content_invoke_tool_text|>"
-    static let inklingToolError = "<|content_tool_error|>"
     static let inklingEndMessage = "<|end_message|>"
-    static let inklingEndSampling = "<|content_model_end_sampling|>"
-    static let inklingMarkers = [
-        inklingMessageModel, inklingThinking, inklingText, inklingToolJSON, inklingToolText,
-        inklingToolError, inklingEndMessage, inklingEndSampling,
-    ]
 
     private var isInklingChannelParser: Bool {
         startTag == Self.inklingThinking && endTag == Self.inklingEndMessage
-    }
-
-    /// Route Inkling's channel-switched turn:
-    ///
-    ///   <|message_model|><|content_thinking|>REASONING<|end_message|>
-    ///   <|message_model|><|content_text|>ANSWER<|end_message|>
-    ///   <|message_model|>NAME<|content_invoke_tool_json|>{"name":…,"args":{…}}<|end_message|>
-    ///   <|content_model_end_sampling|>
-    ///
-    /// Thinking goes to `.reasoning`, text to `.content`. The `NAME` header is
-    /// protocol (the JSON repeats the name) and is consumed. A tool message is
-    /// re-emitted to `.content` as `<|content_invoke_tool_json|>JSON<|end_message|>`
-    /// so the Inkling tool parser receives a complete, unambiguous envelope;
-    /// every other marker is consumed. Text before any marker is visible
-    /// content (never reasoning).
-    private mutating func drainInklingChannel(allowPartialTagAtEnd: Bool = true)
-        -> [ReasoningSegment]
-    {
-        var out: [ReasoningSegment] = []
-        while !buffer.isEmpty {
-            guard let (range, tag) = firstRange(of: Self.inklingMarkers, in: buffer) else {
-                // No complete marker: emit what cannot be the start of one.
-                var hold = 0
-                if allowPartialTagAtEnd {
-                    for marker in Self.inklingMarkers {
-                        for length in stride(from: min(marker.count - 1, buffer.count), to: 0, by: -1)
-                        where buffer.hasSuffix(String(marker.prefix(length))) {
-                            hold = max(hold, length)
-                            break
-                        }
-                    }
-                }
-                let cut = buffer.index(buffer.endIndex, offsetBy: -hold)
-                appendInkling(String(buffer[..<cut]), into: &out)
-                buffer = String(buffer[cut...])
-                break
-            }
-            appendInkling(String(buffer[..<range.lowerBound]), into: &out)
-            buffer.removeSubrange(buffer.startIndex..<range.upperBound)
-            switch tag {
-            case Self.inklingMessageModel:
-                inklingChannel = .header
-            case Self.inklingThinking:
-                inklingChannel = .thinking
-            case Self.inklingText, Self.inklingToolText, Self.inklingToolError:
-                inklingChannel = .text
-            case Self.inklingToolJSON:
-                inklingChannel = .tool
-                out.append(.content(Self.inklingToolJSON))
-            case Self.inklingEndMessage:
-                if inklingChannel == .tool {
-                    out.append(.content(Self.inklingEndMessage))
-                }
-                inklingChannel = .neutral
-            default:  // end of sampling
-                inklingChannel = .neutral
-            }
-            insideReasoning = inklingChannel == .thinking
-        }
-        return out
-    }
-
-    private func appendInkling(_ text: String, into out: inout [ReasoningSegment]) {
-        guard !text.isEmpty else { return }
-        switch inklingChannel {
-        case .header:
-            return  // tool-name header: protocol, consumed
-        case .thinking:
-            if case .reasoning(let prev)? = out.last {
-                out[out.count - 1] = .reasoning(prev + text)
-            } else {
-                out.append(.reasoning(text))
-            }
-        case .neutral, .text, .tool:
-            if case .content(let prev)? = out.last {
-                out[out.count - 1] = .content(prev + text)
-            } else {
-                out.append(.content(text))
-            }
-        }
     }
 
     private mutating func appendHarmonyChannelText(
@@ -1412,7 +1310,7 @@ extension ReasoningParser {
             return ReasoningParser(
                 startTag: "<ernie:think>", endTag: "</ernie:think>", startInReasoning: true)
         case "inkling", "inkling2", "inkling2_loop", "inkling_channels":
-            // Channel-switched (see `drainInklingChannel`). The model opens every
+            // Channel-switched (see `InklingMessageStream`). The model opens every
             // turn itself; the template has no generation prompt.
             return ReasoningParser(
                 startTag: Self.inklingThinking,
