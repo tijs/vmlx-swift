@@ -205,7 +205,15 @@ public class MuseGlimmer: Module, VLMModel, KVCacheDimensionProvider, ModalityBe
     /// text-only prompts to a multimodal model.
     private func visionFeatures(_ pixels: MLXArray, frames: [THW]) -> MLXArray? {
         guard let visionTower, let visionAdapter, let visionProjection else { return nil }
-        return visionProjection(visionAdapter(visionTower(pixels, frames: frames)))
+        let features = visionProjection(visionAdapter(visionTower(pixels, frames: frames)))
+        let text = config.textConfiguration
+        // The 1.5 perception embedding has a scaleless RMSNorm between
+        // the projector and the scatter into the normalized text stream.
+        if text.usesGlimmer15Norms {
+            return MLXFast.rmsNorm(features,
+                weight: MLXArray.ones([text.hiddenSize], dtype: features.dtype), eps: text.rmsNormEps)
+        }
+        return features
     }
 
     private func inputEmbeddings(
@@ -356,7 +364,7 @@ public class MuseGlimmer: Module, VLMModel, KVCacheDimensionProvider, ModalityBe
             }
             out[rehomed] = value
         }
-        return MuseGlimmerTextModel.foldCenteredNorms(out)
+        return MuseGlimmerTextModel.foldCenteredNorms(out, configuration: config.textConfiguration)
     }
 }
 

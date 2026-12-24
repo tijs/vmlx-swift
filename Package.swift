@@ -926,6 +926,7 @@ let package = Package(
                 "NoContextScalingFP32CastSourceTests.swift",
                 "DeepseekV4ChatTemplateFallbackFocusedTests.swift",
                 "MuseGlimmerNormFoldOwnershipTests.swift",
+                "GlimmerDraftWindowTests.swift",
                 "DeepseekV4Step37RuntimeContractsTests.swift",
                 "NAXInt8Metal3RolloutTests.swift",
                 "Qwen4AndInt8KVProfileTests.swift",
