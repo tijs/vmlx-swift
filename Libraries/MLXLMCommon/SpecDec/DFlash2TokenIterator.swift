@@ -1290,7 +1290,12 @@ struct DFlash2TokenIterator: TokenIteratorProtocol {
             let sortedBoundaries = Array(Set(captureBoundaries.filter { $0 > 0 && $0 <= tokens.count })).sorted()
             let boundarySet = Set(sortedBoundaries)
             let step = Swift.max(1, stepSize)
-            var chunker = AdaptivePrefillChunker(requestedStep: step, cache: cache)
+            // Solo rolling verification owns a bounded prompt step. Shrinking it
+            // below 256 on M1 skips the large affine projection path and
+            // makes the prompt arithmetic depend on prior chunk timings.
+            let fixedStep = cache.contains { $0 is DraftWindowCache }
+            var chunker = AdaptivePrefillChunker(
+                requestedStep: step, cache: cache, enabled: fixedStep ? false : nil)
             var logits: MLXArray?
             var conditioning = initialContext
             var retained = conditioning?.hidden
