@@ -3189,6 +3189,17 @@ public func makeDFlash2Iterator(
 ) throws -> (any TokenIteratorProtocol)? {
     guard DFlash2TokenIterator.unservableReason(parameters, input: input, model: target) == nil,
           parameters.jsonSchema == nil else { return nil }
+    guard let cache = makeSoloTargetCache(target: target, parameters: parameters) else { return nil }
+    return try DFlash2TokenIterator(input: input, target: target, drafter: drafter,
+        blockSize: blockSize, cache: cache, parameters: parameters,
+        prefillProgressHandler: prefillProgressHandler)
+}
+
+/// Use identical local windows for ordinary decoding and speculative verification.
+/// Only for bounded, single-request generation without prefix cache reuse.
+public func makeSoloTargetCache(
+    target: any DFlash2Target, parameters: GenerateParameters
+) -> [KVCache]? {
     // A rotating layer cannot undo eviction after speculative verification.
     // Keep all rows until the request ends, with the same local attention
     // window. The host bounds context before allocating these caches.
@@ -3203,7 +3214,5 @@ public func makeDFlash2Iterator(
             cache.append(layer)
         }
     }
-    return try DFlash2TokenIterator(input: input, target: target, drafter: drafter,
-        blockSize: blockSize, cache: cache, parameters: parameters,
-        prefillProgressHandler: prefillProgressHandler)
+    return cache
 }

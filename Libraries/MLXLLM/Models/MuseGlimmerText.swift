@@ -12,9 +12,34 @@ import MLX
 import MLXLMCommon
 import MLXNN
 
-// Use FP16 only inside large prompt projections. Packed codes stay intact,
-// and residuals, attention and single-token decoding keep their native dtype.
-private func projectPrompt(_ layer: Linear, _ input: MLXArray) -> MLXArray {
+// MLX changes the quantized reduction when the row count crosses its
+// matrix-vector cutoff. Use the same eight-row tile for every token on
+// Glimmer 1.5, including a partial verification block. Padding is local
+// to the projection and never enters attention, the cache or the sampler.
+private func projectPrompt(_ layer: Linear, _ input: MLXArray, keyOrValue: Bool = false) -> MLXArray {
+    if Metal3LaneQMM.requireNativeProjection, input.ndim == 3, input.dim(0) == 1,
+       (1...8).contains(input.dim(1)), let q = layer as? QuantizedLinear {
+        let rows = input.dim(1)
+        if keyOrValue {
+            // The narrow K/V projections must retain vector arithmetic.
+            // Separate the batch dimension so MLX cannot fold it into M.
+            if rows == 1 { return layer(input) }
+            if q.mode == .affine, let biases = q.biases, q.bias == nil {
+                let step = rows.isMultiple(of: 4) ? 4 : 1
+                return quantizedMM(
+                    input.reshaped(rows / step, step, -1), q.weight.expandedDimensions(axis: 0),
+                    scales: q.scales.expandedDimensions(axis: 0),
+                    biases: biases.expandedDimensions(axis: 0),
+                    groupSize: q.groupSize, bits: q.bits
+                ).asType(input.dtype).reshaped(1, rows, -1)
+            }
+            return concatenated((0..<rows).map { q(input[0..., $0 ..< ($0 + 1), 0...]) }, axis: 1)
+        }
+        if rows == 8 { return layer(input) }
+        let tile = padded(input, widths: [0, .init((0, 8 - rows)), 0])
+        return layer(tile)[0..., ..<rows, 0...]
+    }
+    // Use FP16 only inside large prompt projections. Packed codes stay intact.
     guard input.dim(1) >= 256, MuseGlimmerTextModel.fastPrompt,
           input.dtype == .bfloat16, let q = layer as? QuantizedLinear,
           q.mode == .affine, q.bias == nil else { return layer(input) }
@@ -681,6 +706,12 @@ private class MuseGlimmerAttention: Module {
     }
 
     private func projectQKVGate(_ x: MLXArray) -> (q: MLXArray, k: MLXArray, v: MLXArray, gate: MLXArray) {
+        if usesGlimmer15Norms && x.dim(1) <= 8 {
+            return (
+                projectPrompt(queryProj, x), projectPrompt(keyProj, x, keyOrValue: true),
+                projectPrompt(valueProj, x, keyOrValue: true), projectPrompt(gateProj, x)
+            )
+        }
         if let pq = AffinePrefillInt8NAX.quantizeInput(x, outlierGuard: true),
             AffinePrefillInt8NAX.twoStageEligible(m: pq.rows, n: nHeads * headDim, k: pq.width),
             let fq = AffinePrefillInt8NAX.matmulPreQuantized(pq, linear: queryProj),
@@ -730,7 +761,25 @@ private class MuseGlimmerAttention: Module {
         let queries: MLXArray
         let keys: MLXArray
         let rotaryOffset = capturedRotaryOffset(for: cache)
-        if !usesGlimmer15Norms, case .scalar(let scalarOffset) = rotaryOffset,
+        if usesGlimmer15Norms, MultiRowDecodeAttention.speculativeScope, L > 1, L <= 8,
+           case .scalar(let offset) = rotaryOffset {
+            // Match the one-row normalization layout and scalar RoPE offset.
+            var qs = [MLXArray](), ks = [MLXArray]()
+            for i in 0..<L {
+                var q = MuseGlimmerMath.scalelessRMSNorm(
+                    rawQ[0..., i ..< (i + 1), 0...].reshaped(B, nHeads, 1, headDim), eps: rmsNormEps) * qkScaleFactor
+                var k = MuseGlimmerMath.scalelessRMSNorm(
+                    rawK[0..., i ..< (i + 1), 0...].reshaped(B, nKVHeads, 1, headDim), eps: rmsNormEps)
+                if let rope {
+                    q = rope(q, offset: offset + i)
+                    k = rope(k, offset: offset + i)
+                }
+                qs.append(q)
+                ks.append(k)
+            }
+            queries = concatenated(qs, axis: 2)
+            keys = concatenated(ks, axis: 2)
+        } else if !usesGlimmer15Norms, case .scalar(let scalarOffset) = rotaryOffset,
             let fused = MuseGlimmerMath.fusedQKNormRoPE(
                 rawQ: rawQ,
                 rawK: rawK,
@@ -767,7 +816,24 @@ private class MuseGlimmerAttention: Module {
         }
 
         let attnOut: MLXArray
-        if isSliding, usesGlimmer15Norms, (3...8).contains(L), nHeads == 16 * nKVHeads, headDim == 128,
+        // A batched SDPA changes BF16 reduction order and can flip a close
+        // greedy decision. Keep projections batched but attend to exactly
+        // the prefix a one-token forward would see, even across a window wrap.
+        if usesGlimmer15Norms, MultiRowDecodeAttention.speculativeScope, B == 1, L > 1, L <= 8,
+           let cache = cache as? KVCacheSimple {
+            let (k, v) = cache.update(keys: keys, values: values)
+            var rows = [MLXArray]()
+            for i in 0..<L {
+                let end = k.dim(2) - L + i + 1
+                let start = isSliding ? max(0, end - slidingWindow) : 0
+                rows.append(MLXFast.scaledDotProductAttention(
+                    queries: queries[0..., 0..., i ..< (i + 1), 0...],
+                    keys: k[0..., 0..., start..<end, 0...],
+                    values: v[0..., 0..., start..<end, 0...],
+                    scale: scale, mask: .none))
+            }
+            attnOut = concatenated(rows, axis: 2)
+        } else if isSliding, usesGlimmer15Norms, (3...8).contains(L), nHeads == 16 * nKVHeads, headDim == 128,
            let cache = cache as? KVCacheSimple, cache.offset + L > slidingWindow,
            cache.offset + L <= 8192, case .array(let causal) = mask, causal.ndim == 2 {
             // Eight adjacent heads share K/V. Fold them into the query axis
@@ -1339,7 +1405,7 @@ public class MuseGlimmerTextModel: Module, LLMModel, KVCacheDimensionProvider {
         if PrefillLastRowLogitsScope.isActive, out.ndim == 3, out.dim(1) > 1 {
             out = out[0..., (-1)..., 0...]
         }
-        return MuseGlimmerTextModel.applyLogitTail(lmHead(out), config: config)
+        return projectToLogits(out)
     }
 
     /// `lm_head(h) * output_multiplier`, then Gemma-style tanh softcapping.
@@ -1503,7 +1569,9 @@ extension MuseGlimmerTextModel: HiddenStateCaptureModel, DFlash2FastPrefillModel
     }
 
     public func projectToLogits(_ hidden: MLXArray) -> MLXArray {
-        MuseGlimmerTextModel.applyLogitTail(lmHead(hidden), config: config)
+        Metal3LaneQMM.$requireNativeProjection.withValue(config.usesGlimmer15Norms) {
+            MuseGlimmerTextModel.applyLogitTail(projectPrompt(lmHead, hidden), config: config)
+        }
     }
 
     public func projectToDraftLogits(_ hidden: MLXArray) -> MLXArray {

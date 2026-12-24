@@ -62,10 +62,15 @@ extension LLMModel {
             // Metal command buffer triggers macOS's `Impacting Interactivity` kill.
             // Clear Metal cache between chunks to reduce memory pressure,
             // matching Python mlx-lm behavior. Critical for MoE models.
-            var chunker = AdaptivePrefillChunker(requestedStep: prefillStepSize, cache: cache)
+            // The solo Glimmer verifier uses fixed chunks and samples from a
+            // single final row. Match its projection shapes without a drafter.
+            let solo = MuseGlimmerTextModel.fastPrompt && self is MuseGlimmerTextModel
+            var chunker = AdaptivePrefillChunker(
+                requestedStep: prefillStepSize, cache: cache, enabled: solo ? false : nil)
             var currentStep = chunker.nextChunkSize(
                 pastTokens: AdaptivePrefillChunker.currentCacheOffset(cache))
-            while flatTokens.size > currentStep {
+            while flatTokens.size > (solo ? 1 : currentStep) {
+                if solo { currentStep = min(currentStep, flatTokens.size - 1) }
                 // Prefill is the only long-running generation phase with no
                 // cancellation points: a client that disconnects mid-prefill
                 // cancels the producer task, but without this check the loop
