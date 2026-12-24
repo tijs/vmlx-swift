@@ -645,6 +645,8 @@ private class MuseGlimmerAttention: Module {
 
     /// `nil` on NoPE layers.
     let rope: RoPELayer?
+    // Glimmer 1.5 uses distinct BF16 rounding points after Q normalization,
+    // residual addition and gating. Keep these separate on both AR and draft paths.
     let verifierWindow: Int?
 
     init(_ config: MuseGlimmerTextConfiguration, layerIdx: Int) {
@@ -728,7 +730,7 @@ private class MuseGlimmerAttention: Module {
         let queries: MLXArray
         let keys: MLXArray
         let rotaryOffset = capturedRotaryOffset(for: cache)
-        if case .scalar(let scalarOffset) = rotaryOffset,
+        if verifierWindow == nil, case .scalar(let scalarOffset) = rotaryOffset,
             let fused = MuseGlimmerMath.fusedQKNormRoPE(
                 rawQ: rawQ,
                 rawK: rawK,
@@ -750,7 +752,9 @@ private class MuseGlimmerAttention: Module {
             var k = rawK.reshaped(B, L, nKVHeads, headDim).transposed(0, 2, 1, 3)
 
             // Scaleless QK-norm with `qkScaleFactor` folded directly into Q's RMSNorm weight.
-            q = MuseGlimmerMath.scaledRMSNorm(q, scale: qkScaleFactor, eps: rmsNormEps)
+            q = verifierWindow == nil
+                ? MuseGlimmerMath.scaledRMSNorm(q, scale: qkScaleFactor, eps: rmsNormEps)
+                : MuseGlimmerMath.scalelessRMSNorm(q, eps: rmsNormEps) * qkScaleFactor
             k = MuseGlimmerMath.scalelessRMSNorm(k, eps: rmsNormEps)
 
             // NoPE layers skip rotary entirely.
@@ -813,7 +817,7 @@ private class MuseGlimmerAttention: Module {
         }
 
         // Gate reads the layer input, not the attention output.
-        if let gated = MuseGlimmerMath.fusedTransposeGateMul(attnOut: attnOut, rawGate: rawGate) {
+        if verifierWindow == nil, let gated = MuseGlimmerMath.fusedTransposeGateMul(attnOut: attnOut, rawGate: rawGate) {
             return projectPrompt(outputProj, gated)
         }
         let attn = attnOut
@@ -836,7 +840,7 @@ private class MuseGlimmerAttention: Module {
         let q: MLXArray
         let k: MLXArray
         let ropePos = (ropeThetaValue != nil) ? scope.ropePositions(prefix: prefix) : nil
-        if let fused = MuseGlimmerMath.fusedQKNormRoPE(
+        if verifierWindow == nil, let fused = MuseGlimmerMath.fusedQKNormRoPE(
             rawQ: rawQ,
             rawK: rawK,
             nHeads: nHeads,
@@ -977,7 +981,7 @@ private class MuseGlimmerAttention: Module {
                 queries: q, keys: k, values: v, cache: cache, scale: scale,
                 mask: .array(scope.attentionMask(prefix: prefix, dtype: q.dtype)))
         }
-        if let gated = MuseGlimmerMath.fusedTransposeGateMul(attnOut: o, rawGate: rawGate) {
+        if verifierWindow == nil, let gated = MuseGlimmerMath.fusedTransposeGateMul(attnOut: o, rawGate: rawGate) {
             return projectPrompt(outputProj, gated)
         }
         let attn = o.transposed(0, 2, 1, 3).reshaped(1, L, nHeads * headDim)
@@ -992,7 +996,9 @@ private class MuseGlimmerMLP: Module, UnaryLayer {
     @ModuleInfo(key: "up_proj") var upProj: UnaryLayer
     @ModuleInfo(key: "down_proj") var downProj: UnaryLayer
 
-    init(dimensions: Int, hiddenDimensions: Int) {
+    let separateActivation: Bool
+    init(dimensions: Int, hiddenDimensions: Int, separateActivation: Bool) {
+        self.separateActivation = separateActivation
         self._gateProj.wrappedValue = Linear(dimensions, hiddenDimensions, bias: false)
         self._upProj.wrappedValue = Linear(dimensions, hiddenDimensions, bias: false)
         self._downProj.wrappedValue = Linear(hiddenDimensions, dimensions, bias: false)
@@ -1000,7 +1006,7 @@ private class MuseGlimmerMLP: Module, UnaryLayer {
     }
 
     func callAsFunction(_ x: MLXArray) -> MLXArray {
-        if x.dim(1) >= 256, MuseGlimmerTextModel.fastPrompt,
+        if separateActivation || (x.dim(1) >= 256 && MuseGlimmerTextModel.fastPrompt),
             let down = downProj as? Linear, let gate = gateProj as? Linear, let up = upProj as? Linear
         {
             return projectPrompt(down, silu(projectPrompt(gate, x)) * projectPrompt(up, x))
@@ -1051,7 +1057,8 @@ private class MuseGlimmerDecoderLayer: Module {
     init(_ config: MuseGlimmerTextConfiguration, layerIdx: Int) {
         self._selfAttention.wrappedValue = MuseGlimmerAttention(config, layerIdx: layerIdx)
         self.mlp = MuseGlimmerMLP(
-            dimensions: config.hiddenSize, hiddenDimensions: config.intermediateSize)
+            dimensions: config.hiddenSize, hiddenDimensions: config.intermediateSize,
+            separateActivation: config.usesGlimmer15Norms)
         self._inputLayerNorm.wrappedValue = MuseGlimmerCenteredRMSNorm(
             dimensions: config.hiddenSize, eps: config.rmsNormEps)
         self._postAttentionLayerNorm.wrappedValue = MuseGlimmerCenteredRMSNorm(
@@ -1073,7 +1080,7 @@ private class MuseGlimmerDecoderLayer: Module {
         let attnSub = selfAttention(inputLayerNorm(x), mask: mask, cache: cache)
         let h: MLXArray
         let mlpIn: MLXArray
-        if let fused = MuseGlimmerMath.fusedPostNormAddPreNorm(
+        if selfAttention.verifierWindow == nil, let fused = MuseGlimmerMath.fusedPostNormAddPreNorm(
             x: x, sub: attnSub,
             wPost: postAttentionLayerNorm.weight, epsPost: postAttentionLayerNorm.eps,
             wPre: preFeedforwardLayerNorm.weight, epsPre: preFeedforwardLayerNorm.eps)
@@ -1109,7 +1116,7 @@ private class MuseGlimmerDecoderLayer: Module {
             sharedOffsetBuf: sharedOffsetBuf)
         let hMid: MLXArray
         let mlpIn: MLXArray
-        if let fused = MuseGlimmerMath.fusedPostNormAddPreNorm(
+        if selfAttention.verifierWindow == nil, let fused = MuseGlimmerMath.fusedPostNormAddPreNorm(
             x: x, sub: attnSub,
             wPost: postAttentionLayerNorm.weight, epsPost: postAttentionLayerNorm.eps,
             wPre: preFeedforwardLayerNorm.weight, epsPre: preFeedforwardLayerNorm.eps)
@@ -1121,7 +1128,7 @@ private class MuseGlimmerDecoderLayer: Module {
             mlpIn = preFeedforwardLayerNorm(hMid)
         }
         let mlpSub = mlp(mlpIn)
-        if let fused = MuseGlimmerMath.fusedPostNormAddPreNorm(
+        if selfAttention.verifierWindow == nil, let fused = MuseGlimmerMath.fusedPostNormAddPreNorm(
             x: hMid, sub: mlpSub,
             wPost: postFeedforwardLayerNorm.weight, epsPost: postFeedforwardLayerNorm.eps,
             wPre: nextPreNorm.weight, epsPre: nextPreNorm.eps)
