@@ -850,6 +850,14 @@ public final class CacheCoordinator: @unchecked Sendable {
             || usesExactBoundaryResidentRAMTier
     }
 
+    func retainExactPromptSnapshot(from cache: [KVCache], copy: Bool = true) -> RetainedPromptCacheSnapshot? {
+        guard canPersistBoundaries,
+            diskCache != nil || !cacheCannotUsePagedCoordinatorRestore(cache)
+                || cacheCanUsePagedWithRotatingCompanion(cache)
+        else { return nil }
+        return retainPromptSnapshot(from: cache, copy: copy)
+    }
+
     private func retainPromptSnapshot(from cache: [KVCache], copy: Bool) -> RetainedPromptCacheSnapshot? {
         guard promptSnapshotStoreAdmission(cache) else { return nil }
         // Most copies compact `state`; innerState also covers occupied
@@ -864,7 +872,7 @@ public final class CacheCoordinator: @unchecked Sendable {
             return nil
         }
         return RetainedPromptCacheSnapshot(
-            cache: makePromptBoundaryCacheSnapshot(from: cache),
+            cache: copy ? makePromptBoundaryCacheSnapshot(from: cache) : cache,
             account: promptSnapshotAccount, bytes: bytes)
     }
 

@@ -1982,7 +1982,9 @@ public struct TokenIterator: TokenIteratorProtocol {
 
     /// Clean cache state captured immediately after prefill and before any
     /// generated token is fed back into the model.
-    var promptCacheSnapshot: [KVCache]?
+    private var retainedPromptSnapshot: RetainedPromptCacheSnapshot?
+    var promptCacheSnapshot: [KVCache]? { retainedPromptSnapshot?.cache }
+    private var exactPromptSnapshotWasDeclined = false
 
     /// Aligned prefill (`AlignedPrefillPrefix.swift`): this request's absolute chunk cuts and store boundary, for a
     /// model whose prompt prefill must be cut at absolute chunk boundaries (MiniMax-M3). nil for every other model, or
@@ -2098,7 +2100,7 @@ public struct TokenIterator: TokenIteratorProtocol {
         self.cachePrefixTokenCounts = []
         self.originalInput = LMInput(text: y)
         self.cacheInitParameters = parameters
-        self.promptCacheSnapshot = nil
+        self.retainedPromptSnapshot = nil
         self.mediaSalt = nil
         self.cacheSaltPlan = CacheBoundarySaltPlan(requestSalt: nil)
 
@@ -2255,7 +2257,7 @@ public struct TokenIterator: TokenIteratorProtocol {
         self.cachePrefixTokenCounts = input.cachePrefixTokenCounts
         self.originalInput = input
         self.cacheInitParameters = effectiveParameters
-        self.promptCacheSnapshot = nil
+        self.retainedPromptSnapshot = nil
 
         // Compute a stable fingerprint of request-scope/media content plus
         // effective cache policy once at init, so both the pre-prepare fetch
@@ -2939,32 +2941,26 @@ public struct TokenIterator: TokenIteratorProtocol {
         // exact DSV4 replay can consume safely. Keep one retained snapshot,
         // not both N-1 and the deliberately skipped exact prompt boundary.
         if retainsPromptSnapshotForStores {
-            // Append-only caches: the prompt rows never change after this point (decode and
-            // DSpark verify append past them, rollbacks trim back to them), so the end-of-turn
-            // stores take views of the finished cache instead of holding a full deep copy
-            // through decode (saves 0.6–4.5 GiB across default INT8 and raw FP16 KV).
-            let deferrableKVMode: Bool = {
-                guard effectiveParameters.kvBits == nil else { return false }
-                switch effectiveParameters.kvMode {
-                case .none:
-                    return true
-                case .affine(let bits, _):
-                    return bits >= 8 && !self.cache.contains { $0 is ZayaCCACache }
-                case .fp8, .turboQuant:
-                    return false
-                }
-            }()
-            let usesCompiledDecode = effectiveParameters.enableCompiledDecode
-                && !Self.compiledDecodeDenied(for: model)
-            if (alignedPrefillPlan != nil || (deferrableKVMode && !usesCompiledDecode)),
-                Self.promptSnapshotViewsEnabled,
+            // Append-only caches under aligned prefill (MiniMax-M3): the prompt rows never change after this point (decode
+            // and DSpark verify append past them, rollbacks trim back to them), so the end-of-turn stores take views of the
+            // finished cache instead of a copy held through the whole decode (4.5 GiB at 35k tokens on M3.1, and a
+            // second copy per boundary store).
+            if alignedPrefillPlan != nil, Self.promptSnapshotViewsEnabled,
                 cacheBoundaryLeafOffsets(self.cache).allSatisfy({ $0 == promptTokenIds.count }),
                 cacheSupportsPrefixViews(self.cache, rows: promptTokenIds.count)
             {
                 self.deferredPromptSnapshotRows = promptTokenIds.count
             } else {
-                self.promptCacheSnapshot = makeRetainedExactPromptSnapshot(from: self.cache)
+                if let cacheCoordinator {
+                    self.retainedPromptSnapshot = cacheCoordinator.retainExactPromptSnapshot(from: self.cache)
+                }
+                self.exactPromptSnapshotWasDeclined = self.retainedPromptSnapshot == nil
             }
+        } else {
+            // Deliberately omitted exact snapshots must not fall back to live
+            // topology and replay a missing history boundary after decode.
+            // Captured stable/stripped checkpoints remain usable independently.
+            self.exactPromptSnapshotWasDeclined = true
         }
         spillHybridStripBoundaryAfterPrefill()
         MemoryStageTrace.log(
@@ -3318,7 +3314,7 @@ public struct TokenIterator: TokenIteratorProtocol {
         self.cachePrefixTokenCounts = input.cachePrefixTokenCounts
         self.originalInput = input
         self.cacheInitParameters = nil
-        self.promptCacheSnapshot = nil
+        self.retainedPromptSnapshot = nil
         self.mediaSalt = nil
         self.cacheSaltPlan = CacheBoundarySaltPlan(requestSalt: nil)
 
@@ -3621,6 +3617,15 @@ public struct TokenIterator: TokenIteratorProtocol {
         // A warm input contains only the suffix after the restored prefix.
         // Snapshot keys and processor boundaries refer to the whole prompt.
         let inputStart = promptTokenIds.count - input.text.tokens.size
+        // These requests cannot persist any boundary: without a coordinator
+        // there is no store, and auxiliary prompts explicitly never store.
+        // Avoid splitting prefill and copying caches that nobody can consume.
+        if cacheCoordinator == nil || originalInput.cachePromptIntent == .auxiliary {
+            try prepareRemainder(
+                input: input, windowSize: windowSize,
+                promptTokensForProcessor: input.text.tokens)
+            return
+        }
         // Prefill to a reusable structural boundary first, copy the exact cache
         // state, then consume the tail. Both halves run through the model's real
         // prepare/forward path in order; this avoids a second full prefill after
@@ -4316,7 +4321,9 @@ public struct TokenIterator: TokenIteratorProtocol {
     // Canonical hybrid prompts are never stored exactly, and their recurrent state
     // cannot be trimmed to a previous boundary. Keep only the captured boundary.
     var retainsPromptSnapshotForStores: Bool {
-        guard cacheCoordinator?.canPersistBoundaries == true, originalInput.cachePromptIntent != .auxiliary else {
+        guard cacheCoordinator?.canPersistBoundaries == true,
+              originalInput.cachePromptIntent != .auxiliary,
+              !cacheRequiresPrefillCapturedDiskSeed(cache) else {
             return false
         }
         return !(cacheCoordinator?.isHybrid == true && hybridStripBoundary != nil
@@ -4351,6 +4358,7 @@ public struct TokenIterator: TokenIteratorProtocol {
         generatedTokenIds: [Int],
         includeGeneratedBoundary: Bool
     ) {
+        defer { retainedPromptSnapshot = nil }
         reconcileUnoCache()
         finishDSpark()
         MemoryStageTrace.log("decode-end", tokens: promptTokenIds.count + generatedTokenIds.count)
@@ -4358,7 +4366,10 @@ public struct TokenIterator: TokenIteratorProtocol {
         // below take views of them. No copy held through decode, none made here.
         if let rows = deferredPromptSnapshotRows {
             deferredPromptSnapshotRows = nil
-            promptCacheSnapshot = prefixViews(of: cache, rows: rows)
+            if let views = prefixViews(of: cache, rows: rows) {
+                retainedPromptSnapshot = cacheCoordinator?.retainExactPromptSnapshot(from: views, copy: false)
+            }
+            exactPromptSnapshotWasDeclined = retainedPromptSnapshot == nil
         }
         defer {
             MemoryStageTrace.log("stores-returned", tokens: promptTokenIds.count + generatedTokenIds.count)
@@ -4649,7 +4660,7 @@ public struct TokenIterator: TokenIteratorProtocol {
                     var seedSnapshot: [KVCache]?
                     if diskSeedBoundary == seedTokens.count {
                         seedSnapshot = capturedDiskSeed
-                    } else if !isReusablePrefixWarmup {
+                    } else if !isReusablePrefixWarmup, !exactPromptSnapshotWasDeclined {
                         seedSnapshot = cacheSnapshotForBoundary(
                             tokens: seedTokens,
                             storageSnapshot: storageTopologySnapshot,
@@ -4744,7 +4755,7 @@ public struct TokenIterator: TokenIteratorProtocol {
                     {
                         let snapshot =
                             stableBoundarySnapshots.removeValue(forKey: preFinal)
-                            ?? (usesCanonicalHybridBoundary
+                            ?? (usesCanonicalHybridBoundary || exactPromptSnapshotWasDeclined
                                 ? nil
                                 : cacheSnapshotForBoundary(
                                     tokens: preFinalTokens,
@@ -4845,11 +4856,11 @@ public struct TokenIterator: TokenIteratorProtocol {
                     // and runs after the answer is already visible.
                     let boundarySnapshotOrNil =
                         stableBoundarySnapshots.removeValue(forKey: storeBoundary)
-                        ?? cacheSnapshotForBoundary(
+                        ?? (exactPromptSnapshotWasDeclined ? nil : cacheSnapshotForBoundary(
                             tokens: boundaryTokens,
                             storageSnapshot: storageTopologySnapshot,
                             storageSnapshotTokenCount: storageSnapshotTokenCount,
-                            allowDiskBackedRederive: allowRederive)
+                            allowDiskBackedRederive: allowRederive))
                     if ProcessInfo.processInfo.environment["VMLX_CACHE_FETCH_TRACE"] == "1" {
                         // Hybrid-SSM models never store the seed their own
                         // fetch probes for, so a second conversation re-prefills
