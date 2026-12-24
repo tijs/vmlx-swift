@@ -2215,3 +2215,31 @@ struct DFlash2TokenIterator: TokenIteratorProtocol {
         return true
     }
 }
+
+/// Solo generation for hosts that own the stream task and must drain it
+/// after cancellation. A nil result leaves the caller's cache untouched.
+public func makeDFlash2Iterator(
+    input: LMInput, target: any DFlash2Target, drafter: DFlash2DraftModel,
+    blockSize: Int, parameters: GenerateParameters,
+    prefillProgressHandler: (@Sendable (PrefillProgress) -> Void)? = nil
+) throws -> (any TokenIteratorProtocol)? {
+    guard DFlash2TokenIterator.unservableReason(parameters, input: input, model: target) == nil,
+          parameters.jsonSchema == nil else { return nil }
+    // A rotating layer cannot undo eviction after speculative verification.
+    // Keep all rows until the request ends, with the same local attention
+    // window. The host bounds context before allocating these caches.
+    let layers = target.newCache(parameters: parameters)
+    var cache: [KVCache] = []
+    for layer in layers {
+        if let ring = layer as? RotatingKVCache {
+            guard ring.keep == 0, let window = ring.maxSize, window > 0 else { return nil }
+            cache.append(DraftWindowCache(window: window))
+        } else {
+            guard layer.isTrimmable else { return nil }
+            cache.append(layer)
+        }
+    }
+    return try DFlash2TokenIterator(input: input, target: target, drafter: drafter,
+        blockSize: blockSize, cache: cache, parameters: parameters,
+        prefillProgressHandler: prefillProgressHandler)
+}

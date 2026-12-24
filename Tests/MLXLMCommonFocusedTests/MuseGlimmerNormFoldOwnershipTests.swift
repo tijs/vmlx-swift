@@ -146,3 +146,19 @@ struct MuseGlimmerNormFoldOwnershipTests {
     }
 
 }
+
+extension MuseGlimmerNormFoldOwnershipTests {
+    @Test func glimmer15PreservesFinalScaleAndFoldsDecoderGains() throws {
+        let config = try JSONDecoder().decode(MuseGlimmerTextConfiguration.self,
+            from: Data(#"{"pad_token_id":200018,"max_position_embeddings":1048576}"#.utf8))
+        for prefix in ["", "language_model."] {
+            let final = prefix + "model.norm.weight"
+            let layer = prefix + "model.layers.0.input_layernorm.weight"
+            let weights = MuseGlimmerTextModel.foldCenteredNorms(
+                [final: MLXArray([Float(0.25)]), layer: MLXArray([Float(-0.25)])],
+                configuration: config)
+            #expect(weights[final]?.item(Float.self) == 0.25)
+            #expect(weights[layer]?.item(Float.self) == 0.75)
+        }
+    }
+}

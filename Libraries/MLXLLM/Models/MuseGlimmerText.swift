@@ -12,10 +12,22 @@ import MLX
 import MLXLMCommon
 import MLXNN
 
+// Use FP16 only inside large prompt projections. Packed codes stay intact,
+// and residuals, attention and single-token decoding keep their native dtype.
+private func projectPrompt(_ layer: Linear, _ input: MLXArray) -> MLXArray {
+    guard input.dim(1) >= 256, MuseGlimmerTextModel.fastPrompt,
+          input.dtype == .bfloat16, let q = layer as? QuantizedLinear,
+          q.mode == .affine, q.bias == nil else { return layer(input) }
+    return quantizedMM(input.asType(.float16), q.weight, scales: q.scales.asType(.float16),
+        biases: q.biases?.asType(.float16), transpose: true, groupSize: q.groupSize,
+        bits: q.bits, mode: q.mode).asType(input.dtype)
+}
+
 // MARK: - Configuration
 
 public struct MuseGlimmerTextConfiguration: Codable, Sendable {
     public let modelType: String
+    public let padTokenID: Int?
     public let hiddenSize: Int
     public let hiddenLayers: Int
     public let intermediateSize: Int
@@ -36,6 +48,12 @@ public struct MuseGlimmerTextConfiguration: Codable, Sendable {
     /// Per-layer RoPE base; `0` means that layer runs without rotary (NoPE).
     public let layerRopeTheta: [Float]
 
+    /// The 1.5 export changed the final norm and the perception embedding.
+    /// Older Glimmer checkpoints use a different padding ID and position limit.
+    public var usesGlimmer15Norms: Bool {
+        padTokenID == 200018 && maxPositionEmbeddings == 1_048_576
+    }
+
     public func isSliding(_ layer: Int) -> Bool {
         layerTypes.indices.contains(layer)
             ? layerTypes[layer] == "sliding_attention" : true
@@ -50,6 +68,7 @@ public struct MuseGlimmerTextConfiguration: Codable, Sendable {
 
     enum CodingKeys: String, CodingKey {
         case modelType = "model_type"
+        case padTokenID = "pad_token_id"
         case hiddenSize = "hidden_size"
         case hiddenLayers = "num_hidden_layers"
         case intermediateSize = "intermediate_size"
@@ -93,6 +112,7 @@ public struct MuseGlimmerTextConfiguration: Codable, Sendable {
             : try decoder.container(keyedBy: CodingKeys.self)
 
         modelType = try c.decodeIfPresent(String.self, forKey: .modelType) ?? "muse_glimmer_text"
+        padTokenID = try c.decodeIfPresent(Int.self, forKey: .padTokenID)
         hiddenSize = try c.decodeIfPresent(Int.self, forKey: .hiddenSize) ?? 6656
         hiddenLayers = try c.decodeIfPresent(Int.self, forKey: .hiddenLayers) ?? 52
         intermediateSize = try c.decodeIfPresent(Int.self, forKey: .intermediateSize) ?? 19968
@@ -211,9 +231,11 @@ private class MuseGlimmerAttention: Module {
 
     /// `nil` on NoPE layers.
     let rope: RoPELayer?
+    let verifierWindow: Int?
 
     init(_ config: MuseGlimmerTextConfiguration, layerIdx: Int) {
         let dim = config.hiddenSize
+        self.verifierWindow = config.usesGlimmer15Norms ? config.slidingWindow : nil
         self.nHeads = config.attentionHeads
         self.nKVHeads = config.kvHeads
         self.headDim = config.headDim
@@ -246,9 +268,9 @@ private class MuseGlimmerAttention: Module {
     ) -> MLXArray {
         let (B, L) = (x.dim(0), x.dim(1))
 
-        var queries = queryProj(x).reshaped(B, L, nHeads, headDim).transposed(0, 2, 1, 3)
-        var keys = keyProj(x).reshaped(B, L, nKVHeads, headDim).transposed(0, 2, 1, 3)
-        let values = valueProj(x).reshaped(B, L, nKVHeads, headDim).transposed(0, 2, 1, 3)
+        var queries = projectPrompt(queryProj, x).reshaped(B, L, nHeads, headDim).transposed(0, 2, 1, 3)
+        var keys = projectPrompt(keyProj, x).reshaped(B, L, nKVHeads, headDim).transposed(0, 2, 1, 3)
+        let values = projectPrompt(valueProj, x).reshaped(B, L, nKVHeads, headDim).transposed(0, 2, 1, 3)
 
         // Scaleless QK-norm, then the asymmetric factor on Q only.
         queries = MuseGlimmerMath.scalelessRMSNorm(queries, eps: rmsNormEps) * qkScaleFactor
@@ -260,15 +282,27 @@ private class MuseGlimmerAttention: Module {
             keys = applyRotaryPosition(rope, to: keys, cache: cache)
         }
 
-        let attn = attentionWithCacheUpdate(
-            queries: queries, keys: keys, values: values,
-            cache: cache, scale: scale, mask: mask
-        )
-        .transposed(0, 2, 1, 3)
+        let attended: MLXArray
+        if let verifierWindow, (3...8).contains(L), nHeads == 16 * nKVHeads, headDim == 128,
+           let cache = cache as? KVCacheSimple, cache.offset + L > verifierWindow,
+           cache.offset + L <= 8192, case .array(let causal) = mask, causal.ndim == 2 {
+            // Eight adjacent heads share K/V. Fold them into the query axis
+            // so Metal can use fused attention for short verifier blocks.
+            let (k, v) = cache.update(keys: keys, values: values)
+            attended = MLXFast.scaledDotProductAttention(
+                queries: queries.reshaped(B, nHeads / 8, 8 * L, headDim),
+                keys: k, values: v, scale: scale,
+                mask: .array(tiled(causal, repetitions: [8, 1]))).reshaped(queries.shape)
+        } else {
+            attended = attentionWithCacheUpdate(
+                queries: queries, keys: keys, values: values,
+                cache: cache, scale: scale, mask: mask)
+        }
+        let attn = attended.transposed(0, 2, 1, 3)
         .reshaped(B, L, nHeads * headDim)
 
         // Gate reads the layer input, not the attention output.
-        return outputProj(attn * sigmoid(gateProj(x)))
+        return projectPrompt(outputProj, attn * sigmoid(projectPrompt(gateProj, x)))
     }
 }
 
@@ -287,7 +321,7 @@ private class MuseGlimmerMLP: Module, UnaryLayer {
     }
 
     func callAsFunction(_ x: MLXArray) -> MLXArray {
-        downProj(silu(gateProj(x)) * upProj(x))
+        projectPrompt(downProj, silu(projectPrompt(gateProj, x)) * projectPrompt(upProj, x))
     }
 }
 
@@ -374,6 +408,13 @@ public class MuseGlimmerModelInner: Module {
     public func callAsFunction(
         _ inputs: MLXArray?, inputEmbedding: MLXArray? = nil, cache: [KVCache?]? = nil
     ) -> MLXArray {
+        forward(inputs, inputEmbedding: inputEmbedding, cache: cache, capture: []).0
+    }
+
+    fileprivate func forward(
+        _ inputs: MLXArray?, inputEmbedding: MLXArray? = nil, cache: [KVCache?]?, capture: Set<Int>
+    ) -> (MLXArray, [Int: MLXArray]) {
+        var captured: [Int: MLXArray] = [:]
         var h: MLXArray
         if let inputEmbedding {
             // Callers pass already-normed embeddings (see `embed`); vision
@@ -393,12 +434,16 @@ public class MuseGlimmerModelInner: Module {
         for (i, layer) in layers.enumerated() {
             let mask = config.isSliding(i) ? slidingMask : fullMask
             h = layer(h, mask: mask, cache: cache?[i] ?? nil)
+            if capture.contains(i) { captured[i] = h }
         }
-        return norm(h)
+        return (norm(h), captured)
     }
 }
 
 public class MuseGlimmerTextModel: Module, LLMModel, KVCacheDimensionProvider {
+    /// Opt in around prefill only. Never change the stored checkpoint or
+    /// alter other callers sharing the same model on a different task.
+    @TaskLocal public static var fastPrompt = false
     @ModuleInfo public var model: MuseGlimmerModelInner
     @ModuleInfo(key: "lm_head") public var lmHead: Linear
 
@@ -442,10 +487,7 @@ public class MuseGlimmerTextModel: Module, LLMModel, KVCacheDimensionProvider {
                 out[key] = value
             }
         }
-        // Fold the centered-norm `+1` in once. Every norm this model uses is
-        // zero-centered, and the vision tower's LayerNorms are excluded above,
-        // so the transform applies to exactly the text tower's RMSNorm gains.
-        return Self.foldCenteredNorms(out)
+        return Self.foldCenteredNorms(out, configuration: config)
     }
 
     /// Zero-centered RMSNorm gains in the text tower. Matched by suffix because
@@ -464,9 +506,15 @@ public class MuseGlimmerTextModel: Module, LLMModel, KVCacheDimensionProvider {
     /// zero gain. The model still loads and still emits text; only a behavioural probe catches
     /// it. `isCenteredNormWeight` already matches both key shapes — bare `norm.weight` here and
     /// `language_model.model.norm.weight` under the VLM — so one function serves both callers.
-    public static func foldCenteredNorms(_ weights: [String: MLXArray]) -> [String: MLXArray] {
+    public static func foldCenteredNorms(
+        _ weights: [String: MLXArray], configuration: MuseGlimmerTextConfiguration? = nil
+    ) -> [String: MLXArray] {
+        // Glimmer 1.5 uses ordinary RMSNorm at the final projection and
+        // centered gains inside each block. Preserve legacy exports.
+        let ordinaryFinal = configuration?.usesGlimmer15Norms == true
         var out = weights
         for (key, value) in out where isCenteredNormWeight(key) {
+            if ordinaryFinal && (key == "norm.weight" || key.hasSuffix(".norm.weight")) { continue }
             out[key] = value + 1
         }
         return out
@@ -508,5 +556,20 @@ public class MuseGlimmerTextModel: Module, LLMModel, KVCacheDimensionProvider {
 extension MuseGlimmerTextModel: LoRAModel {
     public var loraLayers: [Module] {
         model.layers
+    }
+}
+
+extension MuseGlimmerTextModel: HiddenStateCaptureModel, TokenEmbedderModel {
+    public func embed(_ tokenIds: MLXArray) -> MLXArray { model.embed(tokenIds) }
+
+    public func projectToLogits(_ hidden: MLXArray) -> MLXArray {
+        Self.applyLogitTail(lmHead(hidden), config: config)
+    }
+
+    public func callAsFunction(
+        _ inputs: MLXArray, cache: [KVCache]?, captureLayerIDs: Set<Int>
+    ) -> (logits: MLXArray, capturedHiddenStates: [Int: MLXArray]) {
+        let (hidden, taps) = model.forward(inputs, cache: cache, capture: captureLayerIDs)
+        return (projectToLogits(hidden), taps)
     }
 }

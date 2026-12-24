@@ -2987,3 +2987,31 @@ public func maybeQuantizeKVCache(
         }
     }
 }
+
+/// Retain all rows for rollback, but expose only the keys reachable by
+/// the current block. RoPE continues to use the absolute cache offset.
+final class DraftWindowCache: KVCacheSimple {
+    private let window: Int
+
+    init(window: Int) {
+        self.window = window
+        super.init()
+        step = 1024
+    }
+
+    override func update(keys: MLXArray, values: MLXArray) -> (MLXArray, MLXArray) {
+        let start = max(0, offset - window + 1)
+        let (k, v) = super.update(keys: keys, values: values)
+        guard start > 0 else { return (k, v) }
+        return (k[0..., 0..., start..., 0...], v[0..., 0..., start..., 0...])
+    }
+
+    override func makeMask(
+        n: Int, windowSize: Int?, returnArray: Bool
+    ) -> MLXFast.ScaledDotProductAttentionMaskMode {
+        if n == 1 { return .none }
+        let prefix = min(offset, window - 1)
+        if prefix == 0 && n <= window && !returnArray { return .causal }
+        return .array(createCausalMask(n: n, offset: prefix, windowSize: window))
+    }
+}
