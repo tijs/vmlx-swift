@@ -1,5 +1,6 @@
 #if canImport(Metal)
 import MLX
+import MLXNN
 import XCTest
 @testable import MLXLLM
 
@@ -14,10 +15,13 @@ final class InklingIndexedRouteTests: XCTestCase {
             let rows = projection.codes.dim(1)
             let shape = [128, rows, width / 64]
             let size = 128 * rows * (width / 16)
-            projection.codes = (arange(size, dtype: .uint32) * UInt32(2654435761))
+            let codes = (arange(size, dtype: .uint32) * UInt32(2654435761))
                 .reshaped([128, rows, width / 16])
-            projection.blockScales = MLXArray.full(shape, values: MLXArray(Float(0.0078125))).asType(.bfloat16)
-            projection.affineBiases = MLXArray.full(shape, values: MLXArray(Float(-0.01171875))).asType(.bfloat16)
+            let scales = MLXArray.full(shape, values: MLXArray(Float(0.0078125))).asType(.bfloat16)
+            let biases = MLXArray.full(shape, values: MLXArray(Float(-0.01171875))).asType(.bfloat16)
+            try projection.update(parameters: ModuleParameters.unflattened([
+                "codes": codes, "block_scales": scales, "affine_biases": biases,
+            ]), verify: .noUnusedKeys)
         }
         let x = sin(arange(32 * 2304, dtype: .float32) * Float(0.019))
             .reshaped([32, 2304]).asType(.bfloat16)
@@ -30,7 +34,7 @@ final class InklingIndexedRouteTests: XCTestCase {
                                       layer(x[16...], indices[16...], weights[16...])], axis: 0)
         let values = direct.asType(.float32).asArray(Float.self)
         XCTAssertGreaterThan(Set(values).count, 16)
-        XCTAssertEqual(values, reference.asType(.float32).asArray(Float.self))
+        XCTAssertTrue(values == reference.asType(.float32).asArray(Float.self))
     }
 }
 #endif
