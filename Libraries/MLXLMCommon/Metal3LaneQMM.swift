@@ -13,8 +13,11 @@ import MLXFast
 import MLXNN
 
 public enum Metal3LaneQMM {
+    /// Allow a model to require native BF16 accumulation and rounding without
+    /// changing the process-wide policy for other loaded models.
+    @TaskLocal public static var requireNativeProjection = false
     public static var isEnabled: Bool {
-        RuntimeEnvironment.value("VMLX_METAL3_LANE_QMM") != "0"
+        !requireNativeProjection && RuntimeEnvironment.value("VMLX_METAL3_LANE_QMM") != "0"
     }
 
     private struct Key: Hashable {

@@ -647,11 +647,11 @@ private class MuseGlimmerAttention: Module {
     let rope: RoPELayer?
     // Glimmer 1.5 uses distinct BF16 rounding points after Q normalization,
     // residual addition and gating. Keep these separate on both AR and draft paths.
-    let verifierWindow: Int?
+    let usesGlimmer15Norms: Bool
 
     init(_ config: MuseGlimmerTextConfiguration, layerIdx: Int) {
         let dim = config.hiddenSize
-        self.verifierWindow = config.usesGlimmer15Norms ? config.slidingWindow : nil
+        self.usesGlimmer15Norms = config.usesGlimmer15Norms
         self.nHeads = config.attentionHeads
         self.nKVHeads = config.kvHeads
         self.headDim = config.headDim
@@ -730,7 +730,7 @@ private class MuseGlimmerAttention: Module {
         let queries: MLXArray
         let keys: MLXArray
         let rotaryOffset = capturedRotaryOffset(for: cache)
-        if verifierWindow == nil, case .scalar(let scalarOffset) = rotaryOffset,
+        if !usesGlimmer15Norms, case .scalar(let scalarOffset) = rotaryOffset,
             let fused = MuseGlimmerMath.fusedQKNormRoPE(
                 rawQ: rawQ,
                 rawK: rawK,
@@ -752,7 +752,7 @@ private class MuseGlimmerAttention: Module {
             var k = rawK.reshaped(B, L, nKVHeads, headDim).transposed(0, 2, 1, 3)
 
             // Scaleless QK-norm with `qkScaleFactor` folded directly into Q's RMSNorm weight.
-            q = verifierWindow == nil
+            q = !usesGlimmer15Norms
                 ? MuseGlimmerMath.scaledRMSNorm(q, scale: qkScaleFactor, eps: rmsNormEps)
                 : MuseGlimmerMath.scalelessRMSNorm(q, eps: rmsNormEps) * qkScaleFactor
             k = MuseGlimmerMath.scalelessRMSNorm(k, eps: rmsNormEps)
@@ -767,8 +767,8 @@ private class MuseGlimmerAttention: Module {
         }
 
         let attnOut: MLXArray
-        if isSliding, let verifierWindow, (3...8).contains(L), nHeads == 16 * nKVHeads, headDim == 128,
-           let cache = cache as? KVCacheSimple, cache.offset + L > verifierWindow,
+        if isSliding, usesGlimmer15Norms, (3...8).contains(L), nHeads == 16 * nKVHeads, headDim == 128,
+           let cache = cache as? KVCacheSimple, cache.offset + L > slidingWindow,
            cache.offset + L <= 8192, case .array(let causal) = mask, causal.ndim == 2 {
             // Eight adjacent heads share K/V. Fold them into the query axis
             // so Metal can use fused attention for short verifier blocks.
@@ -817,7 +817,7 @@ private class MuseGlimmerAttention: Module {
         }
 
         // Gate reads the layer input, not the attention output.
-        if verifierWindow == nil, let gated = MuseGlimmerMath.fusedTransposeGateMul(attnOut: attnOut, rawGate: rawGate) {
+        if !usesGlimmer15Norms, let gated = MuseGlimmerMath.fusedTransposeGateMul(attnOut: attnOut, rawGate: rawGate) {
             return projectPrompt(outputProj, gated)
         }
         let attn = attnOut
@@ -840,7 +840,7 @@ private class MuseGlimmerAttention: Module {
         let q: MLXArray
         let k: MLXArray
         let ropePos = (ropeThetaValue != nil) ? scope.ropePositions(prefix: prefix) : nil
-        if verifierWindow == nil, let fused = MuseGlimmerMath.fusedQKNormRoPE(
+        if !usesGlimmer15Norms, let fused = MuseGlimmerMath.fusedQKNormRoPE(
             rawQ: rawQ,
             rawK: rawK,
             nHeads: nHeads,
@@ -855,9 +855,10 @@ private class MuseGlimmerAttention: Module {
             q = fused.q
             k = fused.k
         } else {
-            var qTmp = MuseGlimmerMath.scaledRMSNorm(
-                rawQ.reshaped(1, L, nHeads, headDim).transposed(0, 2, 1, 3),
-                scale: qkScaleFactor, eps: rmsNormEps)
+            let qRows = rawQ.reshaped(1, L, nHeads, headDim).transposed(0, 2, 1, 3)
+            var qTmp = usesGlimmer15Norms
+                ? MuseGlimmerMath.scalelessRMSNorm(qRows, eps: rmsNormEps) * qkScaleFactor
+                : MuseGlimmerMath.scaledRMSNorm(qRows, scale: qkScaleFactor, eps: rmsNormEps)
             var kTmp = MuseGlimmerMath.scalelessRMSNorm(
                 rawK.reshaped(1, L, nKVHeads, headDim).transposed(0, 2, 1, 3),
                 eps: rmsNormEps)
@@ -981,7 +982,7 @@ private class MuseGlimmerAttention: Module {
                 queries: q, keys: k, values: v, cache: cache, scale: scale,
                 mask: .array(scope.attentionMask(prefix: prefix, dtype: q.dtype)))
         }
-        if verifierWindow == nil, let gated = MuseGlimmerMath.fusedTransposeGateMul(attnOut: o, rawGate: rawGate) {
+        if !usesGlimmer15Norms, let gated = MuseGlimmerMath.fusedTransposeGateMul(attnOut: o, rawGate: rawGate) {
             return projectPrompt(outputProj, gated)
         }
         let attn = o.transposed(0, 2, 1, 3).reshaped(1, L, nHeads * headDim)
@@ -1080,7 +1081,7 @@ private class MuseGlimmerDecoderLayer: Module {
         let attnSub = selfAttention(inputLayerNorm(x), mask: mask, cache: cache)
         let h: MLXArray
         let mlpIn: MLXArray
-        if selfAttention.verifierWindow == nil, let fused = MuseGlimmerMath.fusedPostNormAddPreNorm(
+        if !selfAttention.usesGlimmer15Norms, let fused = MuseGlimmerMath.fusedPostNormAddPreNorm(
             x: x, sub: attnSub,
             wPost: postAttentionLayerNorm.weight, epsPost: postAttentionLayerNorm.eps,
             wPre: preFeedforwardLayerNorm.weight, epsPre: preFeedforwardLayerNorm.eps)
@@ -1116,7 +1117,7 @@ private class MuseGlimmerDecoderLayer: Module {
             sharedOffsetBuf: sharedOffsetBuf)
         let hMid: MLXArray
         let mlpIn: MLXArray
-        if selfAttention.verifierWindow == nil, let fused = MuseGlimmerMath.fusedPostNormAddPreNorm(
+        if !selfAttention.usesGlimmer15Norms, let fused = MuseGlimmerMath.fusedPostNormAddPreNorm(
             x: x, sub: attnSub,
             wPost: postAttentionLayerNorm.weight, epsPost: postAttentionLayerNorm.eps,
             wPre: preFeedforwardLayerNorm.weight, epsPre: preFeedforwardLayerNorm.eps)
@@ -1128,7 +1129,7 @@ private class MuseGlimmerDecoderLayer: Module {
             mlpIn = preFeedforwardLayerNorm(hMid)
         }
         let mlpSub = mlp(mlpIn)
-        if selfAttention.verifierWindow == nil, let fused = MuseGlimmerMath.fusedPostNormAddPreNorm(
+        if !selfAttention.usesGlimmer15Norms, let fused = MuseGlimmerMath.fusedPostNormAddPreNorm(
             x: hMid, sub: mlpSub,
             wPost: postFeedforwardLayerNorm.weight, epsPost: postFeedforwardLayerNorm.eps,
             wPre: nextPreNorm.weight, epsPre: nextPreNorm.eps)
@@ -1190,6 +1191,18 @@ public class MuseGlimmerModelInner: Module {
         inputEmbedding: MLXArray? = nil,
         cache: [KVCache?]? = nil,
         captureLayerIDs: Set<Int>
+    ) -> (MLXArray, [Int: MLXArray]) {
+        // Metal 3's half-input path changes the 1.5 conditioning taps and
+        // next-token distribution. Scope the choice to this target forward.
+        Metal3LaneQMM.$requireNativeProjection.withValue(
+            config.usesGlimmer15Norms || Metal3LaneQMM.requireNativeProjection
+        ) {
+            forward(inputs, inputEmbedding: inputEmbedding, cache: cache, captureLayerIDs: captureLayerIDs)
+        }
+    }
+
+    private func forward(
+        _ inputs: MLXArray?, inputEmbedding: MLXArray?, cache: [KVCache?]?, captureLayerIDs: Set<Int>
     ) -> (MLXArray, [Int: MLXArray]) {
         var h: MLXArray
         if let inputEmbedding {
@@ -1446,7 +1459,7 @@ extension MuseGlimmerTextModel: HiddenStateCaptureModel, DFlash2FastPrefillModel
     // On M5+ NAX, Cmlx `qmm_t_nax` (native BF16 scales) + Two-Stage Cooperative INT8 NAX
     // outperform `LaneQMM` on AR, verify M=8..16, and prefill across JANG_6M and JANG_4M
     // while saving ~1.65 GB of packed `laneSBT`. Keep `Metal3LaneQMM` enabled on M1–M4.
-    public var laneQMMEnabled: Bool { !LaneQMM.available() }
+    public var laneQMMEnabled: Bool { !config.usesGlimmer15Norms && !LaneQMM.available() }
 
     public func dflash2MakePrefillSession(tokens: [Int], cache: [KVCache]) -> AnyObject? { nil }
 
