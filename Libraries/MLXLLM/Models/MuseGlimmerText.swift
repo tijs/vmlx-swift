@@ -13,11 +13,12 @@ import MLXLMCommon
 import MLXNN
 
 // MLX changes the quantized reduction when the row count crosses its
-// matrix-vector cutoff. Use the same eight-row tile for every token on
+// matrix-vector cutoff. Use the same eight-row tile for every decode token on
 // Glimmer 1.5, including a partial verification block. Padding is local
 // to the projection and never enters attention, the cache or the sampler.
 private func projectPrompt(_ layer: Linear, _ input: MLXArray, keyOrValue: Bool = false) -> MLXArray {
-    if Metal3LaneQMM.requireNativeProjection, input.ndim == 3, input.dim(0) == 1,
+    if Metal3LaneQMM.requireNativeProjection, !MuseGlimmerTextModel.fastPrompt,
+       input.ndim == 3, input.dim(0) == 1,
        (1...8).contains(input.dim(1)), let q = layer as? QuantizedLinear {
         let rows = input.dim(1)
         if keyOrValue {
@@ -706,7 +707,7 @@ private class MuseGlimmerAttention: Module {
     }
 
     private func projectQKVGate(_ x: MLXArray) -> (q: MLXArray, k: MLXArray, v: MLXArray, gate: MLXArray) {
-        if usesGlimmer15Norms && x.dim(1) <= 8 {
+        if usesGlimmer15Norms && !MuseGlimmerTextModel.fastPrompt && x.dim(1) <= 8 {
             return (
                 projectPrompt(queryProj, x), projectPrompt(keyProj, x, keyOrValue: true),
                 projectPrompt(valueProj, x, keyOrValue: true), projectPrompt(gateProj, x)
