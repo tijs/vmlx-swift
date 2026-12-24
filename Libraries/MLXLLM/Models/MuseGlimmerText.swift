@@ -706,6 +706,13 @@ private class MuseGlimmerAttention: Module {
         super.init()
     }
 
+    // Glimmer 1.5 scales the normalized query in FP32, then casts back
+    // before rotary embedding. In BF16, 3.87 would round to 3.875 first.
+    private func normalizedQuery(_ q: MLXArray) -> MLXArray {
+        let normalized = MuseGlimmerMath.scalelessRMSNorm(q, eps: rmsNormEps)
+        return (normalized.asType(.float32) * qkScaleFactor).asType(q.dtype)
+    }
+
     private func projectQKVGate(_ x: MLXArray) -> (q: MLXArray, k: MLXArray, v: MLXArray, gate: MLXArray) {
         if usesGlimmer15Norms && !MuseGlimmerTextModel.fastPrompt && x.dim(1) <= 8 {
             return (
@@ -767,8 +774,8 @@ private class MuseGlimmerAttention: Module {
             // Match the one-row normalization layout and scalar RoPE offset.
             var qs = [MLXArray](), ks = [MLXArray]()
             for i in 0..<L {
-                var q = MuseGlimmerMath.scalelessRMSNorm(
-                    rawQ[0..., i ..< (i + 1), 0...].reshaped(B, nHeads, 1, headDim), eps: rmsNormEps) * qkScaleFactor
+                var q = normalizedQuery(
+                    rawQ[0..., i ..< (i + 1), 0...].reshaped(B, nHeads, 1, headDim))
                 var k = MuseGlimmerMath.scalelessRMSNorm(
                     rawK[0..., i ..< (i + 1), 0...].reshaped(B, nKVHeads, 1, headDim), eps: rmsNormEps)
                 if let rope {
@@ -804,7 +811,7 @@ private class MuseGlimmerAttention: Module {
             // Scaleless QK-norm with `qkScaleFactor` folded directly into Q's RMSNorm weight.
             q = !usesGlimmer15Norms
                 ? MuseGlimmerMath.scaledRMSNorm(q, scale: qkScaleFactor, eps: rmsNormEps)
-                : MuseGlimmerMath.scalelessRMSNorm(q, eps: rmsNormEps) * qkScaleFactor
+                : normalizedQuery(q)
             k = MuseGlimmerMath.scalelessRMSNorm(k, eps: rmsNormEps)
 
             // NoPE layers skip rotary entirely.
@@ -924,7 +931,7 @@ private class MuseGlimmerAttention: Module {
         } else {
             let qRows = rawQ.reshaped(1, L, nHeads, headDim).transposed(0, 2, 1, 3)
             var qTmp = usesGlimmer15Norms
-                ? MuseGlimmerMath.scalelessRMSNorm(qRows, eps: rmsNormEps) * qkScaleFactor
+                ? normalizedQuery(qRows)
                 : MuseGlimmerMath.scaledRMSNorm(qRows, scale: qkScaleFactor, eps: rmsNormEps)
             var kTmp = MuseGlimmerMath.scalelessRMSNorm(
                 rawK.reshaped(1, L, nKVHeads, headDim).transposed(0, 2, 1, 3),
