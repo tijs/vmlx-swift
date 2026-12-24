@@ -42,6 +42,10 @@ import MLXNN
 // MARK: - Configuration
 
 public struct Inkling2LoopConfiguration: Codable, Sendable {
+    /// Set only while constructing a text-only autoregressive target. Some
+    /// checkpoints declare MTP in config but ship no drafter tensors.
+    @TaskLocal public static var textTargetOnly = false
+
     var modelType: String = "inkling2_loop"
     var hiddenSize: Int = 2304
     var numHiddenLayers: Int = 24
@@ -218,7 +222,7 @@ public struct Inkling2LoopConfiguration: Codable, Sendable {
         loopEnd = loop?.coreEnd ?? 18
         loopPasses = max(loop?.numPasses ?? 3, 1)
         loopGateRank = loop?.gateRank ?? 64
-        if let m = try? outer.decodeIfPresent(MTPConfig.self, forKey: .mtpConfig),
+        if !Self.textTargetOnly, let m = try? outer.decodeIfPresent(MTPConfig.self, forKey: .mtpConfig),
             (m.markovHeadType ?? "rnn_hidden") == "rnn_hidden"
         {
             var d = Inkling2DSparkConfig()
@@ -240,7 +244,7 @@ public struct Inkling2LoopConfiguration: Codable, Sendable {
             d.targetLayerIds = m.targetLayerIds ?? [5, 23, 41, 48]
             dspark = d
         }
-        if Inkling2VisionConfiguration.enabled,
+        if !Self.textTargetOnly, Inkling2VisionConfiguration.enabled,
             var v = try? outer.decodeIfPresent(Inkling2VisionConfiguration.self, forKey: .visionConfig)
         {
             v.textHiddenSize = hiddenSize
@@ -2667,7 +2671,11 @@ extension Inkling2LoopModel {
 }
 
 extension Inkling2LoopModel: SafetensorsLoadKeyExcluding {
-    public func excludeFromGenericSafetensorsLoad(key: String) -> Bool { customTensorNames.contains(key) }
+    public func excludeFromGenericSafetensorsLoad(key: String) -> Bool {
+        if vision == nil, Self.visionKey(key) != nil { return true }
+        if drafter == nil, key.hasPrefix("mtp_drafter.") { return true }
+        return customTensorNames.contains(key)
+    }
     public var requiresExactTensorMmapBuffers: Bool { !customTensorNames.isEmpty }
 }
 
