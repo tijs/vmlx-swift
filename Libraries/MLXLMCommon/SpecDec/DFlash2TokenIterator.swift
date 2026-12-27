@@ -3445,7 +3445,8 @@ public final class DFlash2PromptCache {
               entry.context.layerIDs == ids, entry.context.isProjected == projected
         else { return (boundary, nil) }
         for (live, saved) in zip(layers, entry.layers) {
-            live.state = saved.state.map(ownedStateCopy)
+            guard let layer = live as? KVCacheSimple else { return (boundary, nil) }
+            layer.state = saved.state.map(ownedStateCopy)
         }
         MLX.eval(layers)
         if entry.tokens.count == boundary { pending = entry }
