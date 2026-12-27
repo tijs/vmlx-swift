@@ -515,6 +515,7 @@ struct DFlash2TokenIterator: TokenIteratorProtocol {
         cache: [KVCache]? = nil,
         parameters: GenerateParameters,
         cacheCoordinator: CacheCoordinator? = nil,
+        soloPrefixCache: DFlash2PromptCache? = nil,
         prefillProgressHandler: (@Sendable (PrefillProgress) -> Void)? = nil
     ) throws {
         guard input.text.tokens.size > 0 else {
@@ -910,6 +911,20 @@ struct DFlash2TokenIterator: TokenIteratorProtocol {
             }
         }
 
+        let soloStep = Swift.max(1, effectiveParameters.prefillStepSize)
+        var checkpoint = 0
+        if let soloPrefixCache, cacheCoordinator == nil, !mediaPrefill,
+           !input.requiresPostPrepareCacheKey, target.dflash2PrefillSeparatesFinalToken,
+           self.cache.contains(where: { $0 is DraftWindowCache }),
+           self.cache.allSatisfy({ $0 is KVCacheSimple && $0.offset == 0 }) {
+            (checkpoint, restoredConditioningContext) = soloPrefixCache.begin(
+                target: target as AnyObject, drafter: drafter, tokens: tokensToPrefill,
+                step: soloStep, layers: self.cache, ids: self.orderedLayerIDs, projected: self.compactConditioning)
+            if let restoredConditioningContext {
+                tokensToPrefill.removeFirst(restoredConditioningContext.end)
+            }
+        }
+
         // MARK: prefill with capture
 
         let prefillStart = Date.timeIntervalSinceReferenceDate
@@ -960,6 +975,7 @@ struct DFlash2TokenIterator: TokenIteratorProtocol {
         let allCaptureRelatives: [Int] = {
             var rels = extraHybridCaptureAbsolutes.map { $0 - restoredCount }
             if let captureAt { rels.append(captureAt) }
+            if checkpoint > restoredCount { rels.append(checkpoint - restoredCount) }
             return Array(Set(rels)).sorted()
         }()
 
@@ -1069,6 +1085,12 @@ struct DFlash2TokenIterator: TokenIteratorProtocol {
             let line = "[DFlash2Init] lastLogits=\(logitsShape) hidden=\(hiddenShape)\n"
             RuntimeDiagnostics.write(Data(line.utf8))
         }
+        if checkpoint > restoredCount,
+           let (layers, context) = prefill.capturedBoundaries[checkpoint - restoredCount],
+           let context {
+            soloPrefixCache?.stage(tokens: Array(self.promptTokenIds.prefix(checkpoint)),
+                step: soloStep, layers: layers, context: context)
+        }
         if let captureAt, let captured = prefill.capturedDeferred[captureAt] {
             self.hybridStripDeferredCheckpoint = captured.0
             self.hybridStripSnapshot = nil
@@ -1079,8 +1101,8 @@ struct DFlash2TokenIterator: TokenIteratorProtocol {
             self.hybridStripConditioningContext = captured.1
         } else {
             self.hybridStripDeferredCheckpoint = prefill.boundaryDeferred
-            self.hybridStripSnapshot = prefill.boundarySnapshot
-            self.hybridStripConditioningContext = prefill.boundaryContext
+            self.hybridStripSnapshot = checkpoint > 0 ? nil : prefill.boundarySnapshot
+            self.hybridStripConditioningContext = checkpoint > 0 ? nil : prefill.boundaryContext
         }
         var extraSnaps: [Int: ([KVCache], DFlash2PrefixContext?)] = [:]
         var extraDeferred: [Int: (HybridAppendOnlyBoundaryCheckpoint, DFlash2PrefixContext?)] = [:]
@@ -3385,11 +3407,68 @@ struct DFlash2TokenIterator: TokenIteratorProtocol {
     }
 }
 
+/// One text checkpoint per serial engine. Call finish after draining each stream.
+/// Only prompt rows are stored. Speculative verification mutates separate live arrays.
+public final class DFlash2PromptCache {
+    private let byteLimit: Int
+    private let tokenLimit: Int
+    private weak var owner: AnyObject?
+    private weak var draft: DFlash2DraftModel?
+    private struct Entry {
+        let tokens: [Int]
+        let step: Int
+        let layers: [KVCache]
+        let context: DFlash2PrefixContext
+    }
+    private var ready: Entry?
+    private var pending: Entry?
+
+    public init(byteLimit: Int, tokenLimit: Int) {
+        self.byteLimit = byteLimit
+        self.tokenLimit = tokenLimit
+    }
+
+    public func finish(success: Bool) {
+        if success, let pending { ready = pending }
+        pending = nil
+    }
+
+    fileprivate func begin(target: AnyObject, drafter: DFlash2DraftModel, tokens: [Int],
+                           step: Int, layers: [KVCache], ids: [Int], projected: Bool
+    ) -> (Int, DFlash2PrefixContext?) {
+        pending = nil
+        let boundary = Swift.min(tokenLimit, tokens.count - 1) / step * step
+        defer { ready = nil; owner = target; draft = drafter }
+        guard let entry = ready, owner === target, draft === drafter,
+              entry.step == step, entry.tokens.count <= boundary,
+              tokens.starts(with: entry.tokens), entry.layers.count == layers.count,
+              entry.context.layerIDs == ids, entry.context.isProjected == projected
+        else { return (boundary, nil) }
+        for (live, saved) in zip(layers, entry.layers) {
+            live.state = saved.state.map(ownedStateCopy)
+        }
+        MLX.eval(layers)
+        if entry.tokens.count == boundary { pending = entry }
+        return (boundary, entry.context)
+    }
+
+    fileprivate func stage(tokens: [Int], step: Int, layers: [KVCache], context: DFlash2PrefixContext) {
+        guard layers.allSatisfy({ $0.offset == tokens.count }), context.end == tokens.count else { return }
+        let arrays = layers.flatMap(\.state)
+        guard arrays.reduce(context.hidden.nbytes, { $0 + $1.nbytes }) <= byteLimit,
+              let saved = DFlash2PrefixContext(hidden: ownedStateCopy(context.hidden), end: context.end,
+                  layerIDs: context.layerIDs, isProjected: context.isProjected) else { return }
+        MLX.eval(arrays + [saved.hidden])
+        pending = Entry(tokens: tokens, step: step, layers: layers, context: saved)
+    }
+}
+
 /// Solo generation for hosts that own the stream task and must drain it
 /// after cancellation. A nil result leaves the caller's cache untouched.
 public func makeDFlash2Iterator(
     input: LMInput, target: any DFlash2Target, drafter: DFlash2DraftModel,
     blockSize: Int, parameters: GenerateParameters,
+    soloPrefixCache: DFlash2PromptCache? = nil,
     prefillProgressHandler: (@Sendable (PrefillProgress) -> Void)? = nil
 ) throws -> (any TokenIteratorProtocol)? {
     guard DFlash2TokenIterator.unservableReason(parameters, input: input, model: target) == nil,
@@ -3397,7 +3476,7 @@ public func makeDFlash2Iterator(
     guard let cache = makeSoloTargetCache(target: target, parameters: parameters) else { return nil }
     return try DFlash2TokenIterator(input: input, target: target, drafter: drafter,
         blockSize: blockSize, cache: cache, parameters: parameters,
-        prefillProgressHandler: prefillProgressHandler)
+        soloPrefixCache: soloPrefixCache, prefillProgressHandler: prefillProgressHandler)
 }
 
 /// Use identical local windows for ordinary decoding and speculative verification.
