@@ -8,7 +8,7 @@ import Testing
 
 @Suite("BatchEngine growing-chat cache source coverage")
 struct BatchEngineGrowingChatCacheSourceTests {
-    @Test("DFlash and DSpark stores retain the requesting chat owner at both boundaries")
+    @Test("DFlash and DSpark stores retain the requesting chat owner at every boundary")
     func draftCacheStoresRetainChatOwner() throws {
         let source = try String(
             contentsOf: FocusedMLXTestSupport.sourceURL(
@@ -17,8 +17,8 @@ struct BatchEngineGrowingChatCacheSourceTests {
         let store = try #require(source.components(separatedBy: "mutating func storeCacheAfterGeneration(").last)
         let calls = store.components(separatedBy: "coordinator.storeAfterGeneration(").dropFirst()
         #expect(
-            calls.count == 5,
-            "hybrid junction, canonical stripped, full-prompt, stable-root and post-answer boundaries all need ownership")
+            calls.count == 6,
+            "deferred and snapshot hybrid junctions, canonical stripped, full-prompt, stable-root and post-answer boundaries all need ownership")
         for call in calls {
             #expect(call.contains("chainId: cacheInitParameters.cacheChainId"))
         }
