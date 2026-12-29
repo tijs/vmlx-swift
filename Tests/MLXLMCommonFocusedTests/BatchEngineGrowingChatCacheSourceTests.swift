@@ -452,7 +452,7 @@ struct BatchEngineGrowingChatCacheSourceTests {
         #expect(batch.contains("shouldSkipHistoryBoundaryRederiveAfterTrimMiss(storageTopologySnapshot)"))
         #expect(batch.contains("liveSlot.diskSeedSnapshot = nil"))
         #expect(batch.contains("liveSlot.promptCacheSnapshot = nil"))
-        #expect(source.contains("self.promptCacheSnapshot = makeRetainedExactPromptSnapshot("))
+        #expect(source.contains("self.retainedPromptSnapshot = cacheCoordinator.retainExactPromptSnapshot(from: self.cache)"))
         #expect(source.contains("diskSeedSnapshot = nil"))
         #expect(scheduler.contains("var diskSeedSnapshot: [KVCache]?"))
 
@@ -467,10 +467,10 @@ struct BatchEngineGrowingChatCacheSourceTests {
         let seedSelection = try #require(source.range(
             of: "self.diskSeedBoundary = Self.diskSeedBoundaryIndex("))
         let retainedSnapshot = try #require(source.range(
-            of: "self.promptCacheSnapshot = makeRetainedExactPromptSnapshot(",
+            of: "self.retainedPromptSnapshot = cacheCoordinator.retainExactPromptSnapshot(from: self.cache)",
             range: seedSelection.lowerBound..<source.endIndex))
         let compiledDecode = try #require(source.range(
-            of: "if effectiveParameters.enableCompiledDecode",
+            of: "if !usesActiveSpill, effectiveParameters.enableCompiledDecode",
             range: retainedSnapshot.lowerBound..<source.endIndex))
         #expect(seedSelection.lowerBound < retainedSnapshot.lowerBound)
         #expect(retainedSnapshot.lowerBound < compiledDecode.lowerBound)
@@ -790,16 +790,25 @@ struct BatchEngineGrowingChatCacheSourceTests {
         #expect(storeSource.contains("MLXCacheIOLock.withSerializedMLXCacheIO"))
         #expect(storeSource.contains("MLX.eval(materialized)"))
         #expect(storeSource.contains("synchronizeComputeStream()"))
-        #expect(storeSource.contains("let disk: SSMCompanionDiskStore?"))
+        #expect(storeSource.contains("var disk = diskStore"))
         #expect(promptTailSource.contains("input.text.tokenIds"))
         #expect(!promptTailSource.contains("tailArray.asArray"))
 
         let materialize = try #require(storeSource.range(of: "MLX.eval(materialized)"))
-        let lruLock = try #require(storeSource.range(of: "lock.lock()"))
+        // Budget reservation and LRU publication are separate critical sections.
+        // Neither the MLX evaluation nor the disk write may hold the LRU lock.
+        func next(_ text: String, after start: String.Index) throws -> String.Index {
+            try #require(storeSource.range(of: text, range: start..<storeSource.endIndex)).upperBound
+        }
+        let reserveLock = try next("lock.lock()", after: storeSource.startIndex)
+        let reservation = try next("reserveStorage(bytes)", after: reserveLock)
+        let reserved = try next("lock.unlock()", after: reservation)
+        #expect(reserved < materialize.lowerBound)
+        let publishLock = try next("lock.lock()", after: materialize.upperBound)
+        let published = try next("entries.append(", after: publishLock)
+        let unlocked = try next("lock.unlock()", after: published)
         let diskWrite = try #require(storeSource.range(of: "try? disk.store("))
-
-        #expect(materialize.lowerBound < lruLock.lowerBound)
-        #expect(lruLock.lowerBound < diskWrite.lowerBound)
+        #expect(unlocked < diskWrite.lowerBound)
     }
 
     @Test("token iterator trims full cache hits before one-token seed prefill")
