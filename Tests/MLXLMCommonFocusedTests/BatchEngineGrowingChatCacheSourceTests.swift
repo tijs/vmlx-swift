@@ -18,7 +18,7 @@ struct BatchEngineGrowingChatCacheSourceTests {
         let calls = store.components(separatedBy: "coordinator.storeAfterGeneration(").dropFirst()
         #expect(
             calls.count == 6,
-            "deferred and snapshot hybrid junctions, canonical stripped, full-prompt, stable-root and post-answer boundaries all need ownership")
+            "hybrid junction (deferred and materialized), canonical stripped, full-prompt, stable-root and post-answer boundaries all need ownership")
         for call in calls {
             #expect(call.contains("chainId: cacheInitParameters.cacheChainId"))
         }
@@ -863,7 +863,12 @@ struct BatchEngineGrowingChatCacheSourceTests {
                 "Libraries/MLXLMCommon/BatchEngine/BatchEngine.swift"),
             encoding: .utf8)
 
-        #expect(engine.contains("Task.detached {\n            var detokenizer"))
+        // Detached at any priority: an inherited task would wait behind the actor's cache store.
+        let code = engine.filter { !$0.isWhitespace }
+        #expect(
+            code.range(
+                of: #"Task\.detached(\([^)]*\))?\{vardetokenizer"#, options: .regularExpression)
+                != nil)
         #expect(engine.contains("continuation.yield(.info(finalInfo))"))
         #expect(engine.contains("await engineRef.recordTurboQuantDiagnostics("))
         let terminalYield = try #require(
