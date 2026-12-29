@@ -26,6 +26,16 @@ public enum PrefillLastRowLogitsScope {
     @TaskLocal public static var isActive = false
 }
 
+/// The opposite of ``PrefillLastRowLogitsScope``: for a caller of ``LanguageModel/prepare(_:cache:windowSize:)`` that reads
+/// the logits of every prompt position, such as teacher-forced log-likelihood. Pass a `windowSize` larger than the prompt
+/// as well. While active, ``AdaptivePrefillChunker`` keeps to that window. Otherwise it may cut the prompt to bound the
+/// time of one GPU command, and `prepare` then returns the last position only.
+///
+/// Meant for short prompts: macOS can end a GPU command that blocks the display for about two seconds.
+public enum PrefillEveryRowLogitsScope {
+    @TaskLocal public static var isActive = false
+}
+
 /// A `LogitSampler` is responsible for sampling `logits` produced by
 /// a ``LanguageModel`` to produce a token.
 ///
@@ -3503,7 +3513,8 @@ public struct TokenIterator: TokenIteratorProtocol {
     /// - With a captured strip boundary `strip`: the store seeds of the stable boundaries
     ///   inside the head (`boundary - 1` when `seedsOneShort`, as
     ///   `prepareStableBoundarySegments(captureStoreSeedsOnly:)` keeps them, minus those
-    ///   `isDurable` reports, and none when the head runs its own canonical schedule), then
+    ///   `isDurable` reports, and none when the head runs its own canonical schedule), and under
+    ///   the same conditions the start of the last user message (`preFinalUser`), then
     ///   `strip`, then each later stable boundary and the token before it.
     /// - Without one: each stable boundary after `restored` and the token before it (the
     ///   final-suffix partition).
@@ -3511,6 +3522,7 @@ public struct TokenIterator: TokenIteratorProtocol {
         promptTokenCount: Int,
         restored: Int,
         stablePrefixTokenCounts: [Int],
+        preFinalUser: Int? = nil,
         strip: Int?,
         seedsOneShort: Bool,
         headSeeds: Bool = true,
@@ -3529,6 +3541,7 @@ public struct TokenIterator: TokenIteratorProtocol {
             ? Set(stablePrefixTokenCounts
                 .filter { $0 > 0 && $0 <= strip && $0 < promptTokenCount }
                 .map { seedsOneShort && $0 > 1 ? $0 - 1 : $0 })
+                .union([preFinalUser].compactMap { $0 })
                 .filter { $0 > restored && $0 < strip && !isDurable($0) }
             : []
         return seeds.union([strip]).union(finalSuffixPartition(after: strip)).sorted()
@@ -3838,6 +3851,7 @@ public struct TokenIterator: TokenIteratorProtocol {
             MLX.eval(cache)
             try error.check()
         }
+        PrefillProgressReporter.finishPiece(units: input.text.tokens.size)
     }
 
 #if canImport(Darwin)

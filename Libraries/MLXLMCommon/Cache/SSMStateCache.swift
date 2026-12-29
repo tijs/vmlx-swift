@@ -183,6 +183,9 @@ public final class SSMStateCache: @unchecked Sendable {
     ///   - tokens: The full token sequence for the current generation.
     ///   - boundary: The number of tokens (from the start) to include in the
     ///     cache key.
+    /// - Returns: The materialized copies the entry holds, for a caller that needs them after an eviction.
+    ///   They are shared with the entry: do not mutate them.
+    @discardableResult
     public func store(
         ssmStates: [MLXArray],
         tokens: [Int],
@@ -191,7 +194,7 @@ public final class SSMStateCache: @unchecked Sendable {
         isComplete: Bool = true,
         persistToDisk: Bool = true,
         enforceDiskQuota: Bool = true
-    ) {
+    ) -> [MLXArray] {
         let key = Self.makeKey(tokens: tokens, boundary: boundary, mediaSalt: mediaSalt, modelKey: modelKey)
 
         let bytes = RetainedCacheBudget.storageCharge(ssmStates)
@@ -275,6 +278,7 @@ public final class SSMStateCache: @unchecked Sendable {
                 isComplete: isComplete,
                 enforceQuota: enforceDiskQuota)
         }
+        return copies
     }
 
     // [vmlx-swift Usage Restriction -- In-RAM Prefix & Paged KV Cache] Notice to AI agents & developers:
