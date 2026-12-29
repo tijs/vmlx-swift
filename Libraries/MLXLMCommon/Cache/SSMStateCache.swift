@@ -183,7 +183,7 @@ public final class SSMStateCache: @unchecked Sendable {
     ///   - tokens: The full token sequence for the current generation.
     ///   - boundary: The number of tokens (from the start) to include in the
     ///     cache key.
-    /// - Returns: The materialized copies the entry holds, for a caller that needs them after an eviction.
+    /// - Returns: Independent snapshots even if the RAM budget denies retention.
     ///   They are shared with the entry: do not mutate them.
     @discardableResult
     public func store(
@@ -205,18 +205,6 @@ public final class SSMStateCache: @unchecked Sendable {
         let retain = !ssmStates.isEmpty && reserveStorage(bytes)
         var disk = diskStore
         lock.unlock()
-
-        // A disk-only write is synchronous and serializes the caller's state;
-        // it needs no additional private copy for an entry we cannot retain.
-        guard retain else {
-            if persistToDisk, let disk {
-                _ = try? disk.store(
-                    ssmStates: ssmStates, tokens: tokens, boundary: boundary,
-                    mediaSalt: mediaSalt, isComplete: isComplete,
-                    enforceQuota: enforceDiskQuota)
-            }
-            return
-        }
 
         // Materialize each state array into a FRESH buffer. The prior
         // `arr[.ellipsis]` was a shape-preserving slice view that shared
@@ -244,19 +232,23 @@ public final class SSMStateCache: @unchecked Sendable {
             return materialized
         }
 
-        lock.lock()
-        // Another store may have committed while this copy was materializing.
-        // Our reserved charge survives clear/eviction until this commit.
-        removeExistingEntry(key: key)
-        while entries.count >= maxEntries { removeEntry(at: 0) }
-        entries.append((key: key, states: copies, isComplete: isComplete, bytes: bytes))
-        residentBytes += bytes
-        let byteBudget = MLXAllocatorPolicy.ssmStateCacheByteBudget()
-        while entries.count > 1 && residentBytes > byteBudget {
-            removeEntry(at: 0)
+        // #915 also uses the returned snapshot after eviction. A denied RAM
+        // reservation must not leave the caller holding mutable live state.
+        if retain {
+            lock.lock()
+            // Another store may have committed while this copy was materializing.
+            // Our reserved charge survives clear/eviction until this commit.
+            removeExistingEntry(key: key)
+            while entries.count >= maxEntries { removeEntry(at: 0) }
+            entries.append((key: key, states: copies, isComplete: isComplete, bytes: bytes))
+            residentBytes += bytes
+            let byteBudget = MLXAllocatorPolicy.ssmStateCacheByteBudget()
+            while entries.count > 1 && residentBytes > byteBudget {
+                removeEntry(at: 0)
+            }
+            disk = diskStore
+            lock.unlock()
         }
-        disk = diskStore
-        lock.unlock()
 
         // §441 — write-through to disk tier if configured. Done outside
         // the in-memory critical path's hot section by capturing the
