@@ -3750,15 +3750,6 @@ public struct TokenIterator: TokenIteratorProtocol {
         // A warm input contains only the suffix after the restored prefix.
         // Snapshot keys and processor boundaries refer to the whole prompt.
         let inputStart = promptTokenIds.count - input.text.tokens.size
-        // These requests cannot persist any boundary: without a coordinator
-        // there is no store, and auxiliary prompts explicitly never store.
-        // Avoid splitting prefill and copying caches that nobody can consume.
-        if cacheCoordinator == nil || originalInput.cachePromptIntent == .auxiliary {
-            try prepareRemainder(
-                input: input, windowSize: windowSize,
-                promptTokensForProcessor: input.text.tokens)
-            return
-        }
         // Prefill to a reusable structural boundary first, copy the exact cache
         // state, then consume the tail. Both halves run through the model's real
         // prepare/forward path in order; this avoids a second full prefill after
@@ -4053,6 +4044,13 @@ public struct TokenIterator: TokenIteratorProtocol {
                 let head = split.head
             else { continue }
             try prepareBoundaryHead(head, windowSize: windowSize)
+            // Match batched and MTP chunk arithmetic even without a store.
+            // Only the snapshot itself is optional.
+            if cacheCoordinator == nil || originalInput.cachePromptIntent == .auxiliary {
+                remaining = split.tail
+                consumed = boundary
+                continue
+            }
             if let deferred = HybridAppendOnlyBoundaryCheckpoint.capture(
                 cache: cache, tokenCount: boundary)
             {

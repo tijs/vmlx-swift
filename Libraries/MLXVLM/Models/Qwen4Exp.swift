@@ -4908,7 +4908,14 @@ private final class Qwen4ExpAttention: Module {
     @ModuleInfo(key: "indexer") var indexer: Qwen4ExpQSAIndexer
     let rotary: Qwen35Language.RotaryEmbedding
 
+    // On M1 Max, a packed sparse verify row can differ from its AR step
+    // by 0.00390625 with fused gating. Use the same unfused arithmetic
+    // throughout an MTP-capable model, including its initial prefill.
+    private let useFusedGate: Bool
+
     init(_ config: Qwen4ExpConfiguration) {
+        useFusedGate = config.extras.mtpNumHiddenLayers == 0
+            && RuntimeEnvironment.value("VMLX_QWEN4_QSA_FUSED_GATE") != "0"
         text = config.base.textConfiguration
         let headDim = text.headDim ?? (text.hiddenSize / text.attentionHeads)
         scale = pow(Float(headDim), -0.5)
@@ -5001,7 +5008,7 @@ private final class Qwen4ExpAttention: Module {
                 Device.defaultDevice().deviceType == .gpu,
                 (attended.dtype == .bfloat16 || attended.dtype == .float16),
                 gate.dtype == attended.dtype,
-                RuntimeEnvironment.value("VMLX_QWEN4_QSA_FUSED_GATE") != "0"
+                useFusedGate
             {
                 let totalD = text.attentionHeads * headDim
                 gated = Self.transposeSigmoidGateKernel(
@@ -5394,7 +5401,7 @@ private final class Qwen4ExpAttention: Module {
             let fuseGateInPrefill = !CompiledDecodeTrace.isActive
                 && !Qwen4ExpRowExactCapture.enabled
                 && gate.dtype == query.dtype
-                && RuntimeEnvironment.value("VMLX_QWEN4_QSA_FUSED_GATE") != "0"
+                && useFusedGate
             var chunks: [MLXArray] = []
             chunks.reserveCapacity((S + macroQ - 1) / macroQ)
             for m0 in stride(from: 0, to: S, by: macroQ) {
@@ -5561,7 +5568,7 @@ private final class Qwen4ExpAttention: Module {
             Device.defaultDevice().deviceType == .gpu,
             (attended.dtype == .bfloat16 || attended.dtype == .float16),
             gate.dtype == attended.dtype,
-            RuntimeEnvironment.value("VMLX_QWEN4_QSA_FUSED_GATE") != "0"
+            useFusedGate
         {
             let totalD = text.attentionHeads * headDim
             gated = Self.transposeSigmoidGateKernel(
@@ -5603,7 +5610,7 @@ private final class Qwen4ExpAttention: Module {
             let fusesGate = !CompiledDecodeTrace.isActive
                 && !Qwen4ExpRowExactCapture.enabled
                 && gate.dtype == query.dtype
-                && RuntimeEnvironment.value("VMLX_QWEN4_QSA_FUSED_GATE") != "0"
+                && useFusedGate
             let output = QSAQ8KV.attendDecode(
                 queries: query, keys: keys, values: values, scale: scale,
                 selectedIndices: selectedIndices, effectiveLength: length, gate: fusesGate ? gate : nil)
@@ -5697,7 +5704,7 @@ private final class Qwen4ExpAttention: Module {
             let canFuseGate = !CompiledDecodeTrace.isActive
                 && !Qwen4ExpRowExactCapture.enabled
                 && gate.dtype == query.dtype
-                && RuntimeEnvironment.value("VMLX_QWEN4_QSA_FUSED_GATE") != "0"
+                && useFusedGate
             if case .indices(let selectedIndices)? = sparseSelection {
                 if canFuseGate {
                     let directGated = QSAQ8KV.attendDecode(
@@ -5748,7 +5755,7 @@ private final class Qwen4ExpAttention: Module {
             Device.defaultDevice().deviceType == .gpu,
             (attended.dtype == .bfloat16 || attended.dtype == .float16),
             gate.dtype == attended.dtype,
-            RuntimeEnvironment.value("VMLX_QWEN4_QSA_FUSED_GATE") != "0"
+            useFusedGate
         {
             let totalD = text.attentionHeads * headDim
             gated = Self.transposeSigmoidGateKernel(
