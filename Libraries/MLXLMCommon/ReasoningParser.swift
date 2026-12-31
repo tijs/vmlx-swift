@@ -1391,7 +1391,7 @@ extension ReasoningParser {
                 endTag: Self.inklingEndMessage,
                 startInReasoning: false,
                 stripStrayTags: false)
-        case "muse_glimmer", "muse-glimmer", "muse", "atem":
+        case "muse_glimmer", "muse-glimmer", "muse", "atem", "muse_glimmer_mei":
             // Muse Glimmer's turn is a recipient-channel envelope, observed
             // live off the real bundle:
             //
@@ -1410,12 +1410,18 @@ extension ReasoningParser {
             //   answer streams as content. Outside reasoning the same spelling
             //   is a stray tag and is stripped — which also removes the bare
             //   `to=user<|message|>` some turns emit before any thinking.
+            // Mei clients concatenate content across tool turns. Preserve progress
+            // on the auxiliary channel without routing actual tool calls there.
+            var openers = [" to=self<|message|>", "<|start|>assistant"]
+            if n == "muse_glimmer_mei" {
+                openers += [" to=commentary<|message|>", "to=commentary<|message|>"]
+            }
             return ReasoningParser(
                 startTag: "to=self<|message|>",
                 endTag: "<|eom|>",
                 startInReasoning: false,
                 stripStrayTags: true,
-                startTagAliases: [" to=self<|message|>", "<|start|>assistant"],
+                startTagAliases: openers,
                 endTagAliases: ["to=user<|message|>", " to=user<|message|>"],
                 consumesRecipientHeaders: true)
         default:
