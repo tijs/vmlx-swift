@@ -354,11 +354,12 @@ public enum ToolCallFormat: String, Sendable, Codable, CaseIterable {
             // Feeding it to the shared processor both executes examples and
             // contaminates its buffer before the real content-channel call.
             return false
-        case .dsml, .dsmlV41, .minicpm5, .k2Horizon, .inkling, .hunyuan:
-            // These contracts place complete reasoning inside
-            // <think>...</think> (or <think:opensource>...</think:opensource>) before any tool call.
-            // Tool-shaped examples or malformed protocol text inside reasoning_content are therefore
-            // reasoning, never executable transport.
+        case .dsml, .dsmlV41, .minicpm5, .k2Horizon, .inkling, .hunyuan, .atem:
+            // These contracts place complete reasoning inside their dedicated
+            // thinking channel (`<think>...</think>`, `<think:opensource>`,
+            // or Muse Glimmer's `to=self<|message|>...<|eom|>`) before any
+            // tool call. Tool-shaped examples or malformed protocol text inside
+            // reasoning_content are therefore reasoning, never executable transport.
             return false
         default:
             return true
