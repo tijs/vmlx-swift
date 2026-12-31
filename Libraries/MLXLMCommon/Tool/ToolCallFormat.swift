@@ -647,6 +647,12 @@ public enum ToolCallFormat: String, Sendable, Codable, CaseIterable {
             return .atem
         }
 
+        // MiniCPM-o 5.5 (`minicpmo`) uses the Qwen3.5 XML-function tool envelope:
+        // `<tool_call><function=name><parameter=key>value</parameter></function></tool_call>`.
+        if compact == "minicpmo" || normalized.hasPrefix("minicpmo_") {
+            return .xmlFunction
+        }
+
         return nil
     }
 

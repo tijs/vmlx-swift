@@ -127,7 +127,11 @@ public final class SSMStateCache: @unchecked Sendable {
                   retainedBudget: RetainedCacheBudget(limit: nil))
     }
 
-    init(maxEntries: Int, modelKey: String?, retainedBudget: RetainedCacheBudget) {
+    private let headroomBudget: @Sendable () -> Int
+
+    init(maxEntries: Int, modelKey: String?, retainedBudget: RetainedCacheBudget,
+         headroomBudget: @escaping @Sendable () -> Int = { MLXAllocatorPolicy.ssmStateCacheByteBudget() }) {
+        self.headroomBudget = headroomBudget
         self.maxEntries = maxEntries
         self.modelKey = modelKey
         self.retainedAccount = retainedBudget.makeAccount()
@@ -239,13 +243,9 @@ public final class SSMStateCache: @unchecked Sendable {
             // Another store may have committed while this copy was materializing.
             // Our reserved charge survives clear/eviction until this commit.
             removeExistingEntry(key: key)
-            while entries.count >= maxEntries { removeEntry(at: 0) }
             entries.append((key: key, states: copies, isComplete: isComplete, bytes: bytes))
             residentBytes += bytes
-            let byteBudget = MLXAllocatorPolicy.ssmStateCacheByteBudget()
-            while entries.count > 1 && residentBytes > byteBudget {
-                removeEntry(at: 0)
-            }
+            evictLockedToLimits()
             disk = diskStore
             lock.unlock()
         }
@@ -344,6 +344,7 @@ public final class SSMStateCache: @unchecked Sendable {
                         isComplete: result.isComplete,
                         bytes: bytes))
                     residentBytes += bytes
+                    evictLockedToLimits()
                 }
                 // Return another deep copy so the caller can mutate
                 // freely — same contract as the in-memory hit path.
@@ -407,7 +408,23 @@ public final class SSMStateCache: @unchecked Sendable {
             mediaSalt: mediaSalt) ?? false
     }
 
-    /// Remove all entries and reset hit/miss/re-derive statistics.
+    /// Called under the LRU lock after admission on both write and restore.
+    /// The shared limit is hard. The headroom target keeps the newest admitted cut.
+    private func evictLockedToLimits() {
+        let target = headroomBudget()
+        while entries.count > 1 && (entries.count > maxEntries || residentBytes > target) {
+            removeEntry(at: 0)
+        }
+    }
+
+    /// Number of entries currently resident in RAM (for testing/diagnostics).
+    var residentEntryCount: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return entries.count
+    }
+
+    /// Remove all entries and reset statistics.
     public func clear() {
         lock.lock()
         defer { lock.unlock() }
@@ -482,9 +499,7 @@ public final class SSMStateCache: @unchecked Sendable {
     /// active generation under macOS memory pressure).
     public func trimToLatest() {
         lock.lock()
-        if entries.count > 1 {
-            entries.removeFirst(entries.count - 1)
-        }
+        while entries.count > 1 { removeEntry(at: 0) }
         lock.unlock()
     }
 

@@ -3,6 +3,7 @@
 
 import Foundation
 import MLX
+import MLXNN
 import SQLite3
 import Testing
 
@@ -219,5 +220,187 @@ struct SentryEngineCacheSafetyTests {
                 #expect(maxErrV < 0.05)
             }
         }
+    }
+
+    @Test("GPTOSS multi-turn generation with affine(8, 64) and explicit quantized cache never crashes (APPLE-MACOS-50Q)")
+    func gptOSSMultiTurnWithAffine8G64DoesNotCrash() throws {
+        let configJSON = #"""
+        {
+          "model_type": "gpt_oss",
+          "num_hidden_layers": 2,
+          "num_local_experts": 4,
+          "num_experts_per_tok": 2,
+          "vocab_size": 128,
+          "rms_norm_eps": 1e-5,
+          "hidden_size": 64,
+          "intermediate_size": 64,
+          "head_dim": 64,
+          "num_attention_heads": 2,
+          "num_key_value_heads": 1,
+          "sliding_window": 16,
+          "layer_types": ["sliding_attention", "full_attention"]
+        }
+        """#
+        let config = try JSONDecoder().decode(GPTOSSConfiguration.self, from: Data(configJSON.utf8))
+        let model = GPTOSSModel(config)
+        // Activate learned attention sinks on both layers (matches real GPT-OSS checkpoints).
+        let sinkValues = MLXArray([Float(1.25), Float(-0.75)]).asType(.bfloat16)
+        model.update(parameters: ModuleParameters.unflattened([
+            "model.layers.0.self_attn.sinks": sinkValues,
+            "model.layers.1.self_attn.sinks": sinkValues,
+        ]))
+        eval(model)
+
+        // 1. Default runtime path: newCache + maybeQuantizeKVCache(.affine(8, 64)).
+        let params = GenerateParameters(maxTokens: 4, kvMode: .affine(bits: 8, groupSize: 64))
+        var cache = model.newCache(parameters: params)
+        #expect(cache[0] is RotatingKVCache)
+        #expect(cache[1] is AttentionSinkKVCache)
+        #expect(cache[1] is NonQuantizableKVCache)
+
+        // Turn 1 prefill + decode + quantization attempt
+        let turn1 = MLXArray([Int32(1), 2, 3, 4]).reshaped(1, 4)
+        let logits1 = model(turn1, cache: cache)
+        eval(logits1)
+        maybeQuantizeKVCache(cache: &cache, kvBits: nil, kvGroupSize: 64, quantizedKVStart: 0, kvMode: .affine(bits: 8, groupSize: 64))
+        #expect(cache[1] is AttentionSinkKVCache)
+
+        let tok1 = MLXArray([Int32(5)]).reshaped(1, 1)
+        let logits1Dec = model(tok1, cache: cache)
+        eval(logits1Dec)
+        #expect(logits1Dec.shape == [1, 1, 128])
+        #expect(logits1Dec.asType(.float32).asArray(Float.self).allSatisfy { $0.isFinite })
+
+        // Turn 2 continuation + decode
+        let turn2 = MLXArray([Int32(6), 7, 8]).reshaped(1, 3)
+        let logits2 = model(turn2, cache: cache)
+        eval(logits2)
+        let tok2 = MLXArray([Int32(9)]).reshaped(1, 1)
+        let logits2Dec = model(tok2, cache: cache)
+        eval(logits2Dec)
+        #expect(cache[1].offset == 9)
+        #expect(logits2Dec.asType(.float32).asArray(Float.self).allSatisfy { $0.isFinite })
+
+        // 2. Forced QuantizedKVCache path: even if a caller injects QuantizedKVCache directly
+        // on a layer with active sinks, GPTOSS must never fatalError and must match native output.
+        let forcedQuantCache: [KVCache] = [
+            RotatingKVCache(maxSize: 16, keep: 0),
+            QuantizedKVCache(groupSize: 64, bits: 8, mode: .affine),
+        ]
+        let qLogits1 = model(turn1, cache: forcedQuantCache)
+        let qLogits1Dec = model(tok1, cache: forcedQuantCache)
+        let qLogits2 = model(turn2, cache: forcedQuantCache)
+        let qLogits2Dec = model(tok2, cache: forcedQuantCache)
+        eval(qLogits1, qLogits1Dec, qLogits2, qLogits2Dec)
+        #expect(qLogits2Dec.asType(.float32).asArray(Float.self).allSatisfy { $0.isFinite })
+        let maxDiff = abs(qLogits2Dec.asType(.float32) - logits2Dec.asType(.float32)).max().item(Float.self)
+        #expect(maxDiff < 0.25)
+    }
+
+    @Test("quantizedScaledDotProductAttention with sinks matches native SDPA on both dequant and score-fallback paths")
+    func quantizedSDPASinksMatchesNativeSDPA() {
+        let scale: Float = 1.0 / sqrt(64.0)
+        for (nQ, nKV) in [(4, 4), (8, 2)] {
+            let q = MLXRandom.normal([1, nQ, 3, 64]).asType(.bfloat16)
+            let k = MLXRandom.normal([1, nKV, 12, 64]).asType(.bfloat16)
+            let v = MLXRandom.normal([1, nKV, 12, 64]).asType(.bfloat16)
+            let sinks = MLXRandom.normal([nQ]).asType(.bfloat16)
+
+            let qk = MLX.quantized(k, groupSize: 64, bits: 8, mode: .affine)
+            let qv = MLX.quantized(v, groupSize: 64, bits: 8, mode: .affine)
+            let dk = dequantized(qk.0, scales: qk.1, biases: qk.2, groupSize: 64, bits: 8, mode: .affine, dtype: .bfloat16)
+            let dv = dequantized(qv.0, scales: qv.1, biases: qv.2, groupSize: 64, bits: 8, mode: .affine, dtype: .bfloat16)
+
+            let ref = MLXFast.scaledDotProductAttention(
+                queries: q, keys: dk, values: dv, scale: scale, mask: .causal, sinks: sinks)
+
+            // Path A: compact dequant + native Metal SDPA with sinks.
+            let outDequant = quantizedScaledDotProductAttention(
+                queries: q, quantizedKeys: qk, quantizedValues: qv,
+                scale: scale, mask: .causal, groupSize: 64, bits: 8, mode: .affine, sinks: sinks)
+
+            // Path B: force quantized-score fallback with FP32 sink column.
+            let savedBudget = QuantizedFlashDecodeAttention.prefillMaxDequantBytes
+            QuantizedFlashDecodeAttention.prefillMaxDequantBytes = 0
+            defer { QuantizedFlashDecodeAttention.prefillMaxDequantBytes = savedBudget }
+            let outFallback = quantizedScaledDotProductAttention(
+                queries: q, quantizedKeys: qk, quantizedValues: qv,
+                scale: scale, mask: .causal, groupSize: 64, bits: 8, mode: .affine, sinks: sinks)
+
+            eval(ref, outDequant, outFallback)
+            let errDequant = abs(outDequant.asType(.float32) - ref.asType(.float32)).max().item(Float.self)
+            let errFallback = abs(outFallback.asType(.float32) - ref.asType(.float32)).max().item(Float.self)
+            #expect(errDequant < 1e-4)
+            #expect(errFallback < 0.05)
+        }
+    }
+
+    @Test("MiMoV2Flash with full-attention sinks stays safe under quantized KV (APPLE-MACOS-50Q sibling)")
+    func mimoV2FlashWithFullAttentionSinksStaysSafeUnderQuantizedKV() throws {
+        let configJSON = #"""
+        {
+          "model_type": "mimo_v2",
+          "num_experts_per_tok": 2,
+          "hybrid_layer_pattern": [0, 1],
+          "moe_layer_freq": [0, 0],
+          "add_swa_attention_sink_bias": true,
+          "add_full_attention_sink_bias": true,
+          "sliding_window_size": 16,
+          "vocab_size": 128,
+          "hidden_size": 64,
+          "intermediate_size": 64,
+          "moe_intermediate_size": 32,
+          "num_hidden_layers": 2,
+          "num_attention_heads": 2,
+          "num_key_value_heads": 1,
+          "n_shared_experts": 1,
+          "n_routed_experts": 4,
+          "routed_scaling_factor": 1.0,
+          "topk_method": "noaux_tc",
+          "scoring_func": "sigmoid",
+          "norm_topk_prob": true,
+          "n_group": 1,
+          "topk_group": 1,
+          "max_position_embeddings": 256,
+          "layernorm_epsilon": 1e-6,
+          "rope_theta": 10000000,
+          "swa_rope_theta": 10000,
+          "swa_num_attention_heads": 2,
+          "swa_num_key_value_heads": 1,
+          "head_dim": 64,
+          "v_head_dim": 64,
+          "swa_head_dim": 64,
+          "swa_v_head_dim": 64,
+          "partial_rotary_factor": 0.5,
+          "attention_value_scale": 1.0
+        }
+        """#
+        let config = try JSONDecoder.json5().decode(
+            MiMoV2FlashConfiguration.self, from: Data(configJSON.utf8))
+        let model = MiMoV2FlashModel(config)
+        let cache = model.newCache(parameters: GenerateParameters(kvMode: .affine(bits: 8, groupSize: 64)))
+        #expect(cache[0] is AttentionSinkKVCache)
+        #expect(cache[1] is RotatingKVCache)
+
+        // Forced QuantizedKVCache directly into attentionWithCacheUpdateAndSinks must not trap.
+        let forced: [KVCache] = [
+            QuantizedKVCache(groupSize: 64, bits: 8, mode: .affine),
+            RotatingKVCache(maxSize: 16),
+        ]
+        let out = model(MLXArray([Int32(1), 2, 3]).reshaped(1, 3), cache: forced)
+        eval(out)
+        #expect(out.shape == [1, 3, 128])
+        #expect(out.asType(.float32).asArray(Float.self).allSatisfy { $0.isFinite })
+    }
+
+    @Test("Inkling2Kernels.affine8G64MultiGemv guards empty/rank-0 error husks (APPLE-MACOS-4YF sibling)")
+    func inklingAffine8MultiGemvGuardsInvalidInputs() {
+        let scalar = MLXArray(Float(0))
+        let zeroLast = MLXArray.zeros([1, 0], type: Float.self)
+        let validW = MLXArray.zeros([8, 64], type: UInt32.self)
+        let validS = MLXArray.zeros([8, 4], type: Float.self)
+        let validB = MLXArray.zeros([8, 4], type: Float.self)
+        #expect(Inkling2Kernels.affine8G64MultiGemv(scalar, weight: validW, scales: validS, biases: validB) == nil)
+        #expect(Inkling2Kernels.affine8G64MultiGemv(zeroLast, weight: validW, scales: validS, biases: validB) == nil)
     }
 }
