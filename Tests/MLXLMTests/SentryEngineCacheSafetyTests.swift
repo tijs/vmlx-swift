@@ -165,4 +165,59 @@ struct SentryEngineCacheSafetyTests {
         eval(outValid)
         #expect(outValid.shape == [4, 16])
     }
+
+    @Test("Q8KVAppend handles simultaneous non-contiguous keys and values (APPLE-MACOS-514/51C/51D/517)")
+    func q8KVAppendHandlesNonContiguousKeysAndValues() throws {
+        // Trigger both ensure_contig copies in Q8KVAppendPrimitive::eval_gpu
+        // across both group sizes (64, 32) and dtypes (bfloat16, float16).
+        // Previously std::vector<array> temps reallocated on the second push_back,
+        // leaving `const array& keys` dangling and crashing in `keys.shape(0)`.
+        for groupSize in [64, 32] {
+            for dtype in [DType.bfloat16, DType.float16] {
+                let cache = QuantizedKVCache(groupSize: groupSize, bits: 8, mode: .affine)
+                let B = 1
+                let H = 4
+                let D = 128
+
+                // Step 1: prefill with transposed (non-contiguous) K and V.
+                let rawK1 = MLXRandom.normal([B, 6, H, D]).asType(dtype)
+                let rawV1 = MLXRandom.normal([B, 6, H, D]).asType(dtype)
+                let k1 = rawK1.transposed(0, 2, 1, 3)  // [1, 4, 6, 128], non-contiguous
+                let v1 = rawV1.transposed(0, 2, 1, 3)  // [1, 4, 6, 128], non-contiguous
+                let (qk1, qv1) = cache.updateQuantized(keys: k1, values: v1)
+                eval(qk1.0, qk1.1, qv1.0, qv1.1)
+                #expect(cache.offset == 6)
+
+                // Step 2: multi-row append (e.g. DFlash2 verify) with sliced + transposed K and V.
+                let rawK2 = MLXRandom.normal([B, 8, H, D]).asType(dtype)
+                let rawV2 = MLXRandom.normal([B, 8, H, D]).asType(dtype)
+                let k2 = rawK2[0..., 2 ..< 6, 0..., 0...].transposed(0, 2, 1, 3)
+                let v2 = rawV2[0..., 1 ..< 5, 0..., 0...].transposed(0, 2, 1, 3)
+                let (qk2, qv2) = cache.updateQuantized(keys: k2, values: v2)
+                eval(qk2.0, qk2.1, qv2.0, qv2.1)
+                #expect(cache.offset == 10)
+
+                // Step 3: single-token decode with transposed K and V.
+                let k3 = MLXRandom.normal([B, 1, H, D]).asType(dtype).transposed(0, 2, 1, 3)
+                let v3 = MLXRandom.normal([B, 1, H, D]).asType(dtype).transposed(0, 2, 1, 3)
+                let (qk3, qv3) = cache.updateQuantized(keys: k3, values: v3)
+                eval(qk3.0, qk3.1, qv3.0, qv3.1)
+                #expect(cache.offset == 11)
+
+                // Verify dequantized cache contents match the concatenated source K/V.
+                let deqK = dequantized(
+                    qk3.0, scales: qk3.1, biases: qk3.2,
+                    groupSize: groupSize, bits: 8, mode: .affine, dtype: dtype)
+                let deqV = dequantized(
+                    qv3.0, scales: qv3.1, biases: qv3.2,
+                    groupSize: groupSize, bits: 8, mode: .affine, dtype: dtype)
+                let refK = concatenated([k1, k2, k3], axis: 2)
+                let refV = concatenated([v1, v2, v3], axis: 2)
+                let maxErrK = abs(deqK.asType(.float32) - refK.asType(.float32)).max().item(Float.self)
+                let maxErrV = abs(deqV.asType(.float32) - refV.asType(.float32)).max().item(Float.self)
+                #expect(maxErrK < 0.05)
+                #expect(maxErrV < 0.05)
+            }
+        }
+    }
 }
