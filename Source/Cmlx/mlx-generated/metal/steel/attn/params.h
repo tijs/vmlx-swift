@@ -40,5 +40,11 @@ struct AttnMaskParams {
   int64_t M_strides[3]; ///< Mask  strides (B, H, qL, kL = 1)
 };
 
+struct AttnRelativeBandParams {
+  int64_t M_strides[3]; ///< Compact bias strides (B, H, qL, distance = 1)
+  int relative_extent;
+  int relative_window;
+};
+
 } // namespace steel
 } // namespace mlx

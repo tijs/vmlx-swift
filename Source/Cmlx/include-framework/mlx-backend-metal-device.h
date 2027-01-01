@@ -69,6 +69,8 @@ class MLX_API CommandEncoder {
   void retain_output(const array& arr);
 
   void dispatch_threadgroups(MTL::Size grid_dims, MTL::Size group_dims);
+  void dispatch_threadgroups_indirect(
+      const MTL::Buffer* arguments, size_t offset, MTL::Size group_dims);
   void dispatch_threads(MTL::Size grid_dims, MTL::Size group_dims);
   void maybeInsertBarrier();
 
