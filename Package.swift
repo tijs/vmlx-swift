@@ -302,7 +302,7 @@ let cmlx = Target.target(
         .headerSearchPath("json/single_include/nlohmann"),
         .headerSearchPath("mlx/mlx/distributed/jaccl/lib"),
         .headerSearchPath("fmt/include"),
-        .define("MLX_VERSION", to: "\"0.33.0\""),
+        .define("MLX_VERSION", to: "\"0.34.0\""),
     ],
     linkerSettings: linkerSettings
 )
@@ -336,6 +336,7 @@ let package = Package(
         .library(name: "MLXEmbedders", targets: ["MLXEmbedders"]),
         .library(name: "RampartPII", targets: ["RampartPII"]),
         .library(name: "AIguardPII", targets: ["AIguardPII"]),
+        .library(name: "VMLXTokenizerBridge", targets: ["VMLXTokenizerBridge"]),
         .library(name: "MLXHuggingFace", targets: ["MLXHuggingFace"]),
         .library(name: "BenchmarkHelpers", targets: ["BenchmarkHelpers"]),
         .library(name: "IntegrationTestHelpers", targets: ["IntegrationTestHelpers"]),
@@ -649,6 +650,11 @@ let package = Package(
             path: "Libraries/IntegrationTestHelpers",
             exclude: ["README.md"]
         ),
+        .target(
+            name: "VMLXTokenizerBridge",
+            dependencies: ["MLXLMCommon", "VMLXTokenizers"],
+            path: "Libraries/VMLXTokenizerBridge"
+        ),
         .macro(
             name: "MLXHuggingFaceMacros",
             dependencies: [
@@ -682,7 +688,6 @@ let package = Package(
                 "MLXLLM",
                 "MLXVLM",
                 "MLXEmbedders",
-                "MLXHuggingFace",
                 "MLXDistributedCore",
                 "MLXDistributedTransport",
                 "MLXDistributedJACCL",
