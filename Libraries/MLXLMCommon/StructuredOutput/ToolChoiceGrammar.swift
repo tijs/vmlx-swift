@@ -717,12 +717,18 @@ public enum ToolChoiceGrammar {
     }
 
     private static func buildInklingEBNF(tools: [ConstrainedToolDeclaration]) -> String {
-        let rawNames = tools.map { ebnfLiteral($0.name) }.joined(separator: " | ")
+        // Mei parses the complete native message. Bind the recipient and JSON
+        // name in one alternative so two declared tools cannot be mixed.
+        let calls = tools.map { tool in
+            let header = ebnfLiteral("<|message_model|>" + tool.name + "<|content_invoke_tool_json|>")
+            return """
+                \(header) ws "{" json_ws "\\"name\\"" json_ws ":" json_ws \(jsonStringInEBNF(tool.name)) json_ws "," json_ws "\\"args\\"" json_ws ":" json_ws json_object json_ws "}" ws "<|end_message|>"
+                """
+        }
         return [
             "root ::= ws ink_call (ws ink_call)* ws (\"<|content_model_end_sampling|>\" ws)?",
             commonWSRule,
-            "ink_call ::= (\"<|message_model|>\" ws (\(rawNames)) ws)? \"<|content_invoke_tool_json|>\" ws json_call ws \"<|end_message|>\"",
-            jsonCallBodyRule(ruleName: "json_call", tools: tools, argsKeys: ["args", "arguments", "parameters"]),
+            "ink_call ::= " + calls.joined(separator: " | "),
             jsonHelperRules,
         ].joined(separator: "\n")
     }

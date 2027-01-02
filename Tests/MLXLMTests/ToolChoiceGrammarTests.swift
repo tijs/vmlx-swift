@@ -254,8 +254,8 @@ final class ToolChoiceGrammarTests: XCTestCase {
             ),
             (
                 .inkling,
-                "<|content_invoke_tool_json|>{\"name\":\"get_weather\",\"args\":{\"city\":\"Tokyo\"}}<|end_message|>",
-                "<|content_invoke_tool_json|>{\"name\":\"wrong_tool\",\"args\":{\"city\":\"Tokyo\"}}<|end_message|>"
+                "<|message_model|>get_weather<|content_invoke_tool_json|>{\"name\":\"get_weather\",\"args\":{\"city\":\"Tokyo\"}}<|end_message|>",
+                "<|message_model|>wrong_tool<|content_invoke_tool_json|>{\"name\":\"wrong_tool\",\"args\":{\"city\":\"Tokyo\"}}<|end_message|>"
             ),
             (
                 .k2Horizon,
@@ -276,6 +276,19 @@ final class ToolChoiceGrammarTests: XCTestCase {
                 rejectedOutputs: ["Hello", "", wrongTool],
                 expectedToolName: "get_weather")
         }
+    }
+
+    func testInklingRequiresMatchingRecipientAndArgs() throws {
+        let header = "<|message_model|>get_weather"
+        let body = #"<|content_invoke_tool_json|>{"name":"get_weather","args":{}}<|end_message|>"#
+        try checkSampleAccepted(
+            format: .inkling, constraint: .required, validOutput: header + body,
+            rejectedOutputs: [
+                body,
+                "<|message_model|>search_notes" + body,
+                header + body.replacingOccurrences(of: "args", with: "arguments"),
+                header + body.replacingOccurrences(of: #","args":{}"#, with: ""),
+            ], expectedToolName: "get_weather")
     }
 
     func testXMLFunctionAlsoAcceptsQwen3JSONAndRejectsOtherToolWhenNamed() throws {
